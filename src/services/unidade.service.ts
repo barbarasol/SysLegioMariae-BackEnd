@@ -2248,6 +2248,77 @@ export async function criarIgreja(
 }
 
 
+/** Confere a permissão efetiva de edição da Igreja/Paróquia/Sede. */
+export async function podeEditarIgreja(igrejaIdValor: unknown, usuarioIdValor: unknown): Promise<boolean> {
+  const igrejaId = normalizarId(igrejaIdValor, 'uma Igreja/Paróquia/Sede');
+  const usuarioId = normalizarId(usuarioIdValor, 'um usuário');
+  const linhas = await sequelize.query<{ pode_editar: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.usuario u
+      JOIN legio.igreja i ON i.id = CAST(:igrejaId AS bigint) AND i.status = 'ATIVA'
+      WHERE u.id = CAST(:usuarioId AS bigint) AND u.status = 'ATIVO'
+        AND (
+          EXISTS (
+            SELECT 1 FROM legio.usuario_perfil_global up
+            JOIN legio.perfil_acesso pa ON pa.id = up.perfil_id
+            WHERE up.usuario_id = u.id AND pa.ativo = TRUE
+              AND pa.codigo IN ('PLATFORM_OWNER', 'PLATFORM_ADMIN')
+          ) OR EXISTS (
+            SELECT 1 FROM legio.usuario_unidade_perfil up
+            JOIN legio.perfil_acesso pa ON pa.id = up.perfil_id
+            JOIN legio.unidade_legionaria ul ON ul.id = up.unidade_id
+            WHERE up.usuario_id = u.id AND up.ativo = TRUE AND pa.ativo = TRUE
+              AND pa.codigo IN ('ADMIN_UNIDADE', 'OPERADOR')
+              AND ul.igreja_id = i.id AND ul.ativo = TRUE
+          ) OR i.usu_inc_id = u.id
+        )
+    ) AS pode_editar
+  `, { replacements: { igrejaId, usuarioId }, type: QueryTypes.SELECT });
+  return linhas[0]?.pode_editar === true;
+}
+
+/** Unidades diretamente cadastradas na igreja; filiação superior é da unidade, não da igreja. */
+export async function listarUnidadesDaIgreja(igrejaIdValor: unknown): Promise<Array<{
+  id: string; tipo: string; tipoNome: string; nome: string;
+  unidadeSuperiorId: string | null; unidadeSuperiorNome: string | null;
+  unidadeSuperiorTipo: string | null; statusAprovacao: string; ativo: boolean;
+  diaReuniaoNome: string | null; horarioInicioReuniao: string | null; horarioFimReuniao: string | null;
+}>> {
+  const igrejaId = normalizarId(igrejaIdValor, 'uma Igreja/Paróquia/Sede');
+  const linhas = await sequelize.query<{
+    id: string; tipo: string; tipo_nome: string; nome: string;
+    unidade_superior_id: string | null; unidade_superior_nome: string | null;
+    unidade_superior_tipo: string | null; status_aprovacao: string; ativo: boolean;
+    dia_reuniao_nome: string | null; horario_inicio_reuniao: string | null; horario_fim_reuniao: string | null;
+  }>(`
+    SELECT ul.id::text, tu.codigo AS tipo, tu.nome AS tipo_nome, ul.nome,
+      ul.unidade_superior_id::text,
+      superior.nome AS unidade_superior_nome,
+      tipo_superior.nome AS unidade_superior_tipo,
+      dr.nome AS dia_reuniao_nome,
+      ul.horario_inicio_reuniao::text,
+      ul.horario_fim_reuniao::text,
+      ul.status_aprovacao, ul.ativo
+    FROM legio.unidade_legionaria ul
+    JOIN legio.tipo_unidade tu ON tu.id = ul.tipo_unidade_id
+    LEFT JOIN legio.unidade_legionaria superior ON superior.id = ul.unidade_superior_id
+    LEFT JOIN legio.tipo_unidade tipo_superior ON tipo_superior.id = superior.tipo_unidade_id
+    LEFT JOIN legio.dia_reuniao dr ON dr.id = ul.dia_reuniao
+    WHERE ul.igreja_id = CAST(:igrejaId AS bigint)
+    ORDER BY tu.ordem_hierarquica NULLS LAST, tu.nome, ul.nome, ul.id
+  `, { replacements: { igrejaId }, type: QueryTypes.SELECT });
+  return linhas.map(linha => ({
+    id: linha.id, tipo: linha.tipo, tipoNome: linha.tipo_nome, nome: linha.nome,
+    unidadeSuperiorId: linha.unidade_superior_id,
+    unidadeSuperiorNome: linha.unidade_superior_nome,
+    unidadeSuperiorTipo: linha.unidade_superior_tipo,
+    statusAprovacao: linha.status_aprovacao, ativo: linha.ativo,
+    diaReuniaoNome: linha.dia_reuniao_nome,
+    horarioInicioReuniao: linha.horario_inicio_reuniao?.slice(0, 5) ?? null,
+    horarioFimReuniao: linha.horario_fim_reuniao?.slice(0, 5) ?? null
+  }));
+}
+
 /**
  * Corrige uma igreja existente, sem alterar os campos de endereço das unidades
  * que a referenciam. Autoriza administrador global, responsável por uma unidade
@@ -2303,9 +2374,6 @@ export async function atualizarIgreja(
       FOR UPDATE
     `, { replacements: { igrejaId }, type: QueryTypes.SELECT, transaction });
     if (!atuais[0]) throw new HttpError(404, 'Igreja/Paróquia/Sede não encontrada ou inativa.');
-    if (atuais[0].id_municipio !== municipioId) {
-      throw new HttpError(400, 'Não é permitido alterar o município de uma igreja vinculada. Corrija o endereço dentro do município atual.');
-    }
     const permissoes = await sequelize.query<{ pode_editar: boolean }>(`
       SELECT EXISTS (
         SELECT 1 FROM legio.usuario u
@@ -2341,6 +2409,7 @@ export async function atualizarIgreja(
     if (repetidos[0]) throw new HttpError(409, 'Já existe uma Igreja/Paróquia/Sede com esse nome no município.');
     const resultado = await sequelize.query<IgrejaRow>(`
       UPDATE legio.igreja SET
+        id_municipio = CAST(:municipioId AS integer),
         nome = :nome, padre = :padre,
         celular = :celular, telefone = :telefone, telefone2 = :telefone2,
         email = :email, site = :site,
