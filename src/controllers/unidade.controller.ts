@@ -303,7 +303,9 @@ export async function listarIgrejas(
     res.json(
       await unidadeService.listarIgrejas(
         req.query.municipioId,
-        req.query.subdivisaoLocalId
+        req.query.subdivisaoLocalId,
+        req.query.ufId,
+        req.query.paisId
       )
     );
   } catch (error) {
@@ -325,6 +327,7 @@ export async function criarIgreja(
       municipioId,
       subdivisaoLocalId,
       codigoPostal,
+      cadastrarVinculoCepRa,
       tipoLogradouro,
       logradouro,
       bairro,
@@ -344,6 +347,7 @@ export async function criarIgreja(
       municipioId,
       subdivisaoLocalId,
       codigoPostal,
+      cadastrarVinculoCepRa,
       tipoLogradouro,
       logradouro,
       bairro,

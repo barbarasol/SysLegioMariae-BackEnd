@@ -84,6 +84,13 @@ type IgrejaRow = {
   nome: string;
   padre: string | null;
   status: string;
+  municipio_id?: string;
+  municipio_nome?: string;
+  uf_id?: string;
+  uf_nome?: string | null;
+  uf_sigla?: string | null;
+  pais_id?: string;
+  subdivisao_local_nome?: string | null;
   subdivisao_local_id: string | null;
   codigo_postal?: string | null;
   logradouro?: string | null;
@@ -95,6 +102,8 @@ type IgrejaRow = {
   telefone2?: string | null;
   email?: string | null;
   site?: string | null;
+  total_conselhos?: number;
+  total_praesidia?: number;
 };
 
 
@@ -196,6 +205,7 @@ export type CriarIgrejaInput = {
   email?: string | null;
   site?: string | null;
   usuarioId: string;
+  cadastrarVinculoCepRa?: boolean;
 };
 
 export type CriarUfInput = {
@@ -353,7 +363,14 @@ export type IgrejaOpcao = {
   nome: string;
   padre: string | null;
   status: string;
+  municipioId?: string;
+  municipioNome?: string;
+  ufId?: string;
+  ufNome?: string | null;
+  ufSigla?: string | null;
+  paisId?: string;
   subdivisaoLocalId: string | null;
+  subdivisaoLocalNome?: string | null;
   codigoPostal: string | null;
   logradouro: string | null;
   numeroLogradouro: string | null;
@@ -364,6 +381,8 @@ export type IgrejaOpcao = {
   telefone2: string | null;
   email: string | null;
   site: string | null;
+  totalConselhos?: number;
+  totalPraesidia?: number;
 };
 
 export type CodigoPostalOpcao = {
@@ -1382,9 +1401,26 @@ async function prepararEnderecoIgreja(
 
   validarCepBrasil(codigoPostal);
 
-  const enderecoApi = await consultarCepBrasilExterno(
-    codigoPostal.replace(/\D/g, '')
-  );
+  let enderecoApi: CepBrasilExterno;
+  try {
+    enderecoApi = await consultarCepBrasilExterno(codigoPostal.replace(/\D/g, ''));
+  } catch (erro) {
+    // Somente o 404 "CEP não encontrado" permite localização manual.
+    // Falhas de comunicação/indisponibilidade (503) continuam bloqueadas.
+    if (!(erro instanceof HttpError) ||
+        !erro.message.includes('CEP não encontrado nos serviços públicos consultados')) {
+      throw erro;
+    }
+    // Município/UF são os IDs locais validados por resolverLocalizacao;
+    // não presumir RA nem criar automaticamente mapeamento CEP -> RA.
+    return {
+      codigoPostal: formatarCepBrasil(codigoPostal),
+      subdivisaoLocalId,
+      logradouro,
+      bairro,
+      localidade: localidade ?? input.localizacao.municipio_nome
+    };
+  }
   const localizacaoApi = await resolverLocalizacaoCepBrasil(enderecoApi);
 
   if (
@@ -1445,6 +1481,64 @@ async function prepararEnderecoIgreja(
     bairro: enderecoApi.bairro ?? bairro,
     localidade: enderecoApi.cidade
   };
+}
+
+/**
+ * Registra um mapeamento de CEP -> RA somente a pedido explícito e após
+ * validação do CEP pela API e da RA no município.
+ * A operação usa a mesma transação do cadastro/edição da igreja.
+ * A manutenção do catálogo geográfico é restrita a administradores globais.
+ */
+async function cadastrarMapeamentoCepRa(
+  solicitado: boolean | undefined,
+  codigoPostal: string | null,
+  municipioId: string,
+  subdivisaoLocalId: string | null,
+  usuarioId: string,
+  transaction: Transaction
+): Promise<void> {
+  if (solicitado !== true) return;
+  if (!codigoPostal || !/^\d{5}-?\d{3}$/.test(codigoPostal) || !subdivisaoLocalId) {
+    throw new HttpError(422, 'Informe um CEP brasileiro válido e selecione a Região Administrativa para registrar o vínculo.');
+  }
+
+  const loc = await resolverLocalizacao(municipioId, transaction);
+  if (!ehMunicipioBrasilia(loc)) {
+    throw new HttpError(422, 'O cadastro do vínculo CEP → Região Administrativa está disponível apenas para Brasília/DF.');
+  }
+  await resolverSubdivisaoLocal(subdivisaoLocalId, municipioId, transaction);
+
+  const privilegios = await sequelize.query<{ autorizado: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.usuario u
+      JOIN legio.usuario_perfil_global up ON up.usuario_id = u.id
+      JOIN legio.perfil_acesso pa ON pa.id = up.perfil_id
+      WHERE u.id = CAST(:usuarioId AS bigint)
+        AND u.status = 'ATIVO' AND pa.ativo = TRUE
+        AND pa.codigo IN ('PLATFORM_OWNER', 'PLATFORM_ADMIN')
+    ) AS autorizado
+  `, { replacements: { usuarioId }, type: QueryTypes.SELECT, transaction });
+  if (!privilegios[0]?.autorizado) {
+    throw new HttpError(403, 'Somente um administrador global pode cadastrar vínculos CEP → Região Administrativa. Você pode salvar a igreja sem solicitar o mapeamento.');
+  }
+
+  // Confirma novamente a correspondência do CEP com Brasília antes do INSERT.
+  // A consulta externa é feita antes de abrir transação em prepararEnderecoIgreja.
+  const cepNumerico = codigoPostal.replace(/\D/g, '');
+  await sequelize.query('SELECT pg_advisory_xact_lock(hashtext(:cepNumerico))', {
+    replacements: { cepNumerico }, type: QueryTypes.SELECT, transaction
+  });
+  const existentes = await listarSubdivisoesCepBrasilia(codigoPostal, municipioId, transaction);
+  if (existentes.some(item => item.subdivisao_local_id !== subdivisaoLocalId)) {
+    throw new HttpError(409, 'Este CEP já está associado a outra Região Administrativa. A correção de um mapeamento existente exige revisão administrativa.');
+  }
+  if (existentes.some(item => item.subdivisao_local_id === subdivisaoLocalId)) return;
+
+  await sequelize.query(`
+    INSERT INTO legio.codigo_postal_subdivisao
+      (codigo_postal, subdivisao_local_id, ativo)
+    VALUES (:codigoPostal, CAST(:subdivisaoLocalId AS bigint), TRUE)
+  `, { replacements: { codigoPostal, subdivisaoLocalId }, transaction });
 }
 
 export async function listarTipos(): Promise<TipoUnidadeOpcao[]> {
@@ -1992,78 +2086,110 @@ export async function buscarCodigosPostais(
   return [];
 }
 
+/** Lista igrejas ativas por recorte geográfico, sem exigir município. */
 export async function listarIgrejas(
-  municipioIdValor: unknown,
-  subdivisaoLocalIdValor?: unknown
+  municipioIdValor?: unknown,
+  subdivisaoLocalIdValor?: unknown,
+  ufIdValor?: unknown,
+  paisIdValor?: unknown
 ): Promise<IgrejaOpcao[]> {
-  const municipioId = normalizarId(
-    municipioIdValor,
-    'um Município/Localidade'
-  );
+  const validarOpcional = (valor: unknown, rotulo: string): string | null => {
+    const texto = normalizarTextoOpcional(valor);
+    if (!texto) return null;
+    if (!/^\d+$/.test(texto)) throw new HttpError(400, `${rotulo} inválido.`);
+    return texto;
+  };
+  const municipioId = validarOpcional(municipioIdValor, 'Município/Localidade');
+  const subdivisaoLocalId = validarOpcional(subdivisaoLocalIdValor, 'Subdivisão Local');
+  const ufId = validarOpcional(ufIdValor, 'UF/Divisão Administrativa');
+  const paisId = validarOpcional(paisIdValor, 'País');
 
-  const subdivisaoLocalId = normalizarTextoOpcional(
-    subdivisaoLocalIdValor
-  );
+  // Cada parâmetro é independente. A consulta por país, UF ou município
+  // não depende dos filtros mais específicos estarem preenchidos.
+  const filtros: string[] = ["i.status = 'ATIVA'"];
+  const replacements: Record<string, string> = {};
 
-  if (
-    subdivisaoLocalId &&
-    !/^\d+$/.test(subdivisaoLocalId)
-  ) {
-    throw new HttpError(400, 'Subdivisão Local inválida.');
+  if (paisId !== null) {
+    filtros.push('u.id_pais = CAST(:paisId AS integer)');
+    replacements['paisId'] = paisId;
+  }
+  if (ufId !== null) {
+    filtros.push('m.id_uf = CAST(:ufId AS integer)');
+    replacements['ufId'] = ufId;
+  }
+  if (municipioId !== null) {
+    filtros.push('i.id_municipio = CAST(:municipioId AS integer)');
+    replacements['municipioId'] = municipioId;
+  }
+  if (subdivisaoLocalId !== null) {
+    filtros.push('i.subdivisao_local_id = CAST(:subdivisaoLocalId AS bigint)');
+    replacements['subdivisaoLocalId'] = subdivisaoLocalId;
   }
 
   const linhas = await sequelize.query<IgrejaRow>(
     `
       SELECT
-        i.id::text,
-        i.nome,
-        i.padre,
-        i.status,
-        i.subdivisao_local_id::text,
+        i.id::text, i.nome, i.padre, i.status,
+        i.id_municipio::text AS municipio_id,
+        m.nome AS municipio_nome,
+        m.id_uf::text AS uf_id,
+        u.nome AS uf_nome,
+        u.sigla AS uf_sigla,
+        u.id_pais::text AS pais_id,
+        i.subdivisao_local_id::text, sl.nome AS subdivisao_local_nome,
+        COALESCE(totais.total_conselhos, 0)::integer AS total_conselhos,
+        COALESCE(totais.total_praesidia, 0)::integer AS total_praesidia,
         i.codigo_postal,
-        i.logradouro,
-        i.numero_logradouro,
-        i.complemento,
-        i.bairro,
-        i.celular,
-        i.telefone,
-        i.telefone2,
-        i.email,
-        i.site
+        i.logradouro, i.numero_logradouro, i.complemento,
+        i.bairro, i.celular, i.telefone, i.telefone2,
+        i.email, i.site
       FROM legio.igreja i
-      WHERE i.id_municipio = CAST(:municipioId AS integer)
-        AND i.status = 'ATIVA'
-        AND (
-          CAST(:subdivisaoLocalId AS varchar) IS NULL
-          OR i.subdivisao_local_id = CAST(:subdivisaoLocalId AS bigint)
-        )
-      ORDER BY i.nome
+      JOIN legio.municipio m ON m.id = i.id_municipio
+      JOIN legio.uf u ON u.id = m.id_uf
+      LEFT JOIN legio.subdivisao_local sl ON sl.id = i.subdivisao_local_id
+      LEFT JOIN (
+        SELECT
+          ul.igreja_id,
+          COUNT(*) FILTER (
+            WHERE tu.codigo ~ '^(CONCILIUM|SENATUS|REGIA|COMITIUM|COMITIA|CURIA)(_|$)'
+          )::integer AS total_conselhos,
+          COUNT(*) FILTER (
+            WHERE tu.codigo ~ '^(PRAESIDIUM|PRAESIDIA)(_|$)'
+          )::integer AS total_praesidia
+        FROM legio.unidade_legionaria ul
+        JOIN legio.tipo_unidade tu ON tu.id = ul.tipo_unidade_id
+        WHERE ul.ativo IS TRUE
+        GROUP BY ul.igreja_id
+      ) totais ON totais.igreja_id = i.id
+      WHERE ${filtros.join(' AND ')}
+      ORDER BY i.nome, m.nome, i.id
+      LIMIT 5000
     `,
     {
-      replacements: {
-        municipioId,
-        subdivisaoLocalId
-      },
+      replacements,
       type: QueryTypes.SELECT
     }
   );
 
   return linhas.map((item) => ({
-    id: item.id,
-    nome: item.nome,
-    padre: item.padre,
-    status: item.status,
+    id: item.id, nome: item.nome, padre: item.padre, status: item.status,
+    municipioId: item.municipio_id,
+    municipioNome: item.municipio_nome,
+    ufId: item.uf_id,
+    ufNome: item.uf_nome ?? null,
+    ufSigla: item.uf_sigla,
+    paisId: item.pais_id,
     subdivisaoLocalId: item.subdivisao_local_id,
+    subdivisaoLocalNome: item.subdivisao_local_nome ?? null,
+    totalConselhos: Number(item.total_conselhos ?? 0),
+    totalPraesidia: Number(item.total_praesidia ?? 0),
     codigoPostal: item.codigo_postal ?? null,
     logradouro: item.logradouro ?? null,
     numeroLogradouro: item.numero_logradouro ?? null,
     complemento: item.complemento ?? null,
-    bairro: item.bairro ?? null,
-    celular: item.celular ?? null,
-    telefone: item.telefone ?? null,
-    telefone2: item.telefone2 ?? null,
-    email: item.email ?? null,
-    site: item.site ?? null
+    bairro: item.bairro ?? null, celular: item.celular ?? null,
+    telefone: item.telefone ?? null, telefone2: item.telefone2 ?? null,
+    email: item.email ?? null, site: item.site ?? null
   }));
 }
 
@@ -2142,6 +2268,9 @@ export async function criarIgreja(
 
       throw new HttpError(409, detalhe);
     }
+
+    await cadastrarMapeamentoCepRa(input.cadastrarVinculoCepRa, endereco.codigoPostal,
+      municipioId, endereco.subdivisaoLocalId, usuarioId, transaction);
 
     const linhas = await sequelize.query<IgrejaRow>(
       `
@@ -2407,6 +2536,8 @@ export async function atualizarIgreja(
         AND lower(btrim(nome)) = lower(btrim(:nome)) LIMIT 1
     `, { replacements: { igrejaId, municipioId, nome }, type: QueryTypes.SELECT, transaction });
     if (repetidos[0]) throw new HttpError(409, 'Já existe uma Igreja/Paróquia/Sede com esse nome no município.');
+    await cadastrarMapeamentoCepRa(input.cadastrarVinculoCepRa, endereco.codigoPostal,
+      municipioId, endereco.subdivisaoLocalId, usuarioId, transaction);
     const resultado = await sequelize.query<IgrejaRow>(`
       UPDATE legio.igreja SET
         id_municipio = CAST(:municipioId AS integer),
