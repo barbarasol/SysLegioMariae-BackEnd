@@ -462,12 +462,12 @@ function validarDistanciaConselho(valor: unknown): string | null {
   return numero.toFixed(2);
 }
 
-/** Duração de deslocamento: até 99 horas e 59 minutos, formato HHH:MM. */
+/** Duração de deslocamento: até 999 horas e 59 minutos, formato H:MM a HHH:MM. */
 function validarHorasDistanciaConselho(valor: unknown): string | null {
   if (valor === null || valor === undefined || String(valor).trim() === '') return null;
   const texto = String(valor).trim();
-  if (!/^\d{1,2}:[0-5]\d$/.test(texto)) {
-    throw new HttpError(400, 'Tempo ao Conselho Superior inválido. Use HH:MM (até 99:59; minutos de 00 a 59).');
+  if (!/^\d{1,3}:[0-5]\d$/.test(texto)) {
+    throw new HttpError(400, 'Tempo ao Conselho Superior inválido. Use H:MM, HH:MM ou HHH:MM (até 999:59; minutos de 00 a 59).');
   }
   return texto; // Mantém 2:30 ou 02:30 conforme a entrada.
 }
