@@ -183,6 +183,8 @@ export type CriarUnidadeInput = {
   horarioFimReuniao?: string | null;
   fusoHorario?: string | null;
   unidadeSuperiorId?: string | null;
+  distanciaConselho?: number | string | null;
+  horasDistanciaConselho?: string | null;
   observacao?: string | null;
   solicitanteUsuarioId: string;
 };
@@ -263,6 +265,8 @@ export type UnidadeEstrutura = {
   subdivisaoLocalNome: string | null;
   statusAprovacao: string;
   ativo: boolean;
+  distanciaConselho?: string | null;
+  horasDistanciaConselho?: string | null;
   numeros?: IndicadoresEstrutura | null;
 };
 
@@ -300,6 +304,8 @@ export type UnidadeDetalhe = {
   horarioFimReuniao: string | null;
   fusoHorario: string | null;
   unidadeSuperiorId: string | null;
+  distanciaConselho: string | null;
+  horasDistanciaConselho: string | null;
   observacao: string | null;
   statusAprovacao: string;
   ativo: boolean;
@@ -442,14 +448,28 @@ function normalizarTextoOpcionalMaiusculo(valor: unknown): string | null {
   return texto === '' ? null : texto;
 }
 
-/**
- * pais_codigo é legado (CHAR(2)). A localização real da unidade é
- * determinada por municipio_id -> uf -> pais. Para países sem sigla
- * alfa-2 preenchida, usamos EX apenas nesse campo legado.
- */
-function codigoPaisLegado(valor: unknown): string {
-  const sigla = normalizarTextoMaiusculo(valor);
-  return /^[A-Z]{2}$/.test(sigla) ? sigla : 'EX';
+/** Distância em quilômetros, NUMERIC(7,2): de 0,00 a 99999,99. */
+function validarDistanciaConselho(valor: unknown): string | null {
+  if (valor === null || valor === undefined || String(valor).trim() === '') return null;
+  const texto = String(valor).trim().replace(',', '.');
+  if (!/^(?:\d{1,5})(?:\.\d{1,2})?$/.test(texto)) {
+    throw new HttpError(400, 'Distância ao Conselho Superior inválida (0 a 99999,99 km).');
+  }
+  const numero = Number(texto);
+  if (!Number.isFinite(numero) || numero < 0 || numero > 99999.99) {
+    throw new HttpError(400, 'Distância ao Conselho Superior fora do intervalo permitido.');
+  }
+  return numero.toFixed(2);
+}
+
+/** Duração de deslocamento: até 99 horas e 59 minutos, formato HHH:MM. */
+function validarHorasDistanciaConselho(valor: unknown): string | null {
+  if (valor === null || valor === undefined || String(valor).trim() === '') return null;
+  const texto = String(valor).trim();
+  if (!/^\d{1,2}:[0-5]\d$/.test(texto)) {
+    throw new HttpError(400, 'Tempo ao Conselho Superior inválido. Use HH:MM (até 99:59; minutos de 00 a 59).');
+  }
+  return texto; // Mantém 2:30 ou 02:30 conforme a entrada.
 }
 
 function normalizarTipo(valor: unknown): string {
@@ -2720,6 +2740,8 @@ export async function criar(
   const unidadeSuperiorId = normalizarTextoOpcional(
     input.unidadeSuperiorId
   );
+  const distanciaConselho = validarDistanciaConselho(input.distanciaConselho);
+  const horasDistanciaConselho = validarHorasDistanciaConselho(input.horasDistanciaConselho);
 
   if (!dataConstituicao) {
     throw new HttpError(
@@ -2780,9 +2802,8 @@ export async function criar(
           subdivisao_local_id,
           municipio_id,
           igreja_id,
-          cidade,
-          estado_regiao,
-          pais_codigo,
+          distancia_conselho,
+          horas_distancia_conselho,
           data_constituicao,
           data_elevacao,
           dia_reuniao,
@@ -2813,9 +2834,8 @@ export async function criar(
           CAST(:sedeSubdivisaoLocalId AS bigint),
           CAST(:municipioId AS integer),
           CAST(:igrejaId AS bigint),
-          :cidade,
-          :estadoRegiao,
-          :paisCodigo,
+          CAST(:distanciaConselho AS numeric(7,2)),
+          :horasDistanciaConselho,
           CAST(:dataConstituicao AS date),
           CAST(:dataElevacao AS date),
           CAST(:diaReuniaoId AS integer),
@@ -2831,8 +2851,6 @@ export async function criar(
         RETURNING
           id::text,
           nome,
-          cidade,
-          estado_regiao,
           status_aprovacao
       `,
       {
@@ -2853,9 +2871,8 @@ export async function criar(
           sedeSubdivisaoLocalId: sede.subdivisaoLocalId,
           municipioId,
           igrejaId,
-          cidade: localizacao.municipio_nome,
-          estadoRegiao: localizacao.uf_nome,
-          paisCodigo: codigoPaisLegado(localizacao.pais_sigla),
+          distanciaConselho,
+          horasDistanciaConselho,
           dataConstituicao,
           dataElevacao,
           diaReuniaoId,
@@ -2903,8 +2920,8 @@ export async function criar(
       id: unidade.id,
       nome: unidade.nome,
       tipo: tipo.codigo,
-      cidade: unidade.cidade,
-      estadoRegiao: unidade.estado_regiao,
+      cidade: localizacao.municipio_nome,
+      estadoRegiao: localizacao.uf_nome,
       statusAprovacao: unidade.status_aprovacao
     };
   });
@@ -2927,6 +2944,8 @@ export async function listarEstrutura(usuarioId: string): Promise<UnidadeEstrutu
     estado_regiao: string | null;
     uf_sigla: string | null;
     subdivisao_local_nome: string | null;
+    distancia_conselho: string | null;
+    horas_distancia_conselho: string | null;
     status_aprovacao: string;
     ativo: boolean;
   }>(
@@ -2943,6 +2962,8 @@ export async function listarEstrutura(usuarioId: string): Promise<UnidadeEstrutu
         uf.nome AS estado_regiao,
         uf.sigla AS uf_sigla,
         sl.nome AS subdivisao_local_nome,
+        ul.distancia_conselho::text,
+        ul.horas_distancia_conselho,
         ul.status_aprovacao,
         ul.ativo
       FROM legio.unidade_legionaria ul
@@ -2978,6 +2999,8 @@ export async function listarEstrutura(usuarioId: string): Promise<UnidadeEstrutu
     estadoRegiao: item.estado_regiao,
     ufSigla: item.uf_sigla,
     subdivisaoLocalNome: item.subdivisao_local_nome,
+    distanciaConselho: item.distancia_conselho,
+    horasDistanciaConselho: item.horas_distancia_conselho,
     statusAprovacao: item.status_aprovacao,
     ativo: item.ativo,
     numeros: indicadoresPorId.get(item.id) ?? null
@@ -3023,6 +3046,8 @@ export async function obterPorId(
     horario_fim_reuniao: string | null;
     fuso_horario: string | null;
     unidade_superior_id: string | null;
+    distancia_conselho: string | null;
+    horas_distancia_conselho: string | null;
     observacao: string | null;
     status_aprovacao: string;
     ativo: boolean;
@@ -3068,6 +3093,8 @@ export async function obterPorId(
         ul.horario_fim_reuniao::text,
         ul.fuso_horario,
         ul.unidade_superior_id::text,
+        ul.distancia_conselho::text,
+        ul.horas_distancia_conselho,
         ul.observacao,
         ul.status_aprovacao,
         ul.ativo
@@ -3133,6 +3160,8 @@ export async function obterPorId(
     horarioFimReuniao: item.horario_fim_reuniao?.slice(0, 5) ?? null,
     fusoHorario: item.fuso_horario,
     unidadeSuperiorId: item.unidade_superior_id,
+    distanciaConselho: item.distancia_conselho,
+    horasDistanciaConselho: item.horas_distancia_conselho,
     observacao: item.observacao,
     statusAprovacao: item.status_aprovacao,
     ativo: item.ativo
@@ -3180,6 +3209,8 @@ export async function atualizar(
   const fusoHorarioInformado = normalizarTextoOpcional(input.fusoHorario);
   const observacao = normalizarTextoOpcional(input.observacao);
   const unidadeSuperiorId = normalizarTextoOpcional(input.unidadeSuperiorId);
+  const distanciaConselho = validarDistanciaConselho(input.distanciaConselho);
+  const horasDistanciaConselho = validarHorasDistanciaConselho(input.horasDistanciaConselho);
 
   if (!dataConstituicao) {
     throw new HttpError(
@@ -3297,9 +3328,8 @@ export async function atualizar(
           subdivisao_local_id = CAST(:sedeSubdivisaoLocalId AS bigint),
           municipio_id = CAST(:municipioId AS integer),
           igreja_id = CAST(:igrejaId AS bigint),
-          cidade = :cidade,
-          estado_regiao = :estadoRegiao,
-          pais_codigo = :paisCodigo,
+          distancia_conselho = CAST(:distanciaConselho AS numeric(7,2)),
+          horas_distancia_conselho = :horasDistanciaConselho,
           data_constituicao = CAST(:dataConstituicao AS date),
           data_elevacao = CAST(:dataElevacao AS date),
           dia_reuniao = CAST(:diaReuniaoId AS integer),
@@ -3313,8 +3343,6 @@ export async function atualizar(
         RETURNING
           id::text,
           nome,
-          cidade,
-          estado_regiao,
           status_aprovacao
       `,
       {
@@ -3336,9 +3364,8 @@ export async function atualizar(
           sedeSubdivisaoLocalId: sede.subdivisaoLocalId,
           municipioId,
           igrejaId,
-          cidade: localizacao.municipio_nome,
-          estadoRegiao: localizacao.uf_nome,
-          paisCodigo: codigoPaisLegado(localizacao.pais_sigla),
+          distanciaConselho,
+          horasDistanciaConselho,
           dataConstituicao,
           dataElevacao,
           diaReuniaoId,
@@ -3359,8 +3386,8 @@ export async function atualizar(
       id: unidade.id,
       nome: unidade.nome,
       tipo: tipo.codigo,
-      cidade: unidade.cidade,
-      estadoRegiao: unidade.estado_regiao,
+      cidade: localizacao.municipio_nome,
+      estadoRegiao: localizacao.uf_nome,
       statusAprovacao: unidade.status_aprovacao
     };
   });

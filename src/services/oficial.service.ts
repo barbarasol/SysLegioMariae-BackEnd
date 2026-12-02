@@ -141,8 +141,8 @@ export async function listar(
         ul.id::text                           AS "unidadeId",
         ul.nome                               AS "unidadeNome",
         tu.codigo                             AS "unidadeTipo",
-        ul.cidade,
-        ul.estado_regiao                      AS "estadoRegiao",
+        mun_unidade.nome AS cidade,
+        uf_unidade.nome                       AS "estadoRegiao",
 
         mcu.numero_mandato                    AS "numeroMandato",
         mcu.data_inicio::text                 AS "dataInicio",
@@ -178,6 +178,10 @@ export async function listar(
         ON p.id = m.pessoa_id
       JOIN legio.unidade_legionaria ul
         ON ul.id = mcu.unidade_id
+      LEFT JOIN legio.municipio mun_unidade
+        ON mun_unidade.id = ul.municipio_id
+      LEFT JOIN legio.uf uf_unidade
+        ON uf_unidade.id = mun_unidade.id_uf
       JOIN legio.tipo_unidade tu
         ON tu.id = ul.tipo_unidade_id
 

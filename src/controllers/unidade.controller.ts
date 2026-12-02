@@ -52,6 +52,8 @@ export async function criar(
       horarioFimReuniao,
       fusoHorario,
       unidadeSuperiorId,
+      distanciaConselho,
+      horasDistanciaConselho,
       observacao
     } = req.body ?? {};
 
@@ -81,6 +83,8 @@ export async function criar(
       horarioFimReuniao,
       fusoHorario,
       unidadeSuperiorId,
+      distanciaConselho,
+      horasDistanciaConselho,
       observacao,
       solicitanteUsuarioId
     });
@@ -425,6 +429,8 @@ export async function atualizar(
       horarioFimReuniao,
       fusoHorario,
       unidadeSuperiorId,
+      distanciaConselho,
+      horasDistanciaConselho,
       observacao
     } = req.body ?? {};
 
@@ -456,6 +462,8 @@ export async function atualizar(
         horarioFimReuniao,
         fusoHorario,
         unidadeSuperiorId,
+        distanciaConselho,
+        horasDistanciaConselho,
         observacao,
         usuarioId
       }

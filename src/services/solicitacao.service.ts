@@ -75,8 +75,8 @@ export async function listar(
         ul.id::text         AS "unidadeId",
         ul.nome             AS "unidadeNome",
         tu.codigo           AS "unidadeTipo",
-        ul.cidade           AS "unidadeCidade",
-        ul.estado_regiao    AS "unidadeEstado",
+        municipio_local.nome  AS "unidadeCidade",
+        uf_local.nome       AS "unidadeEstado",
         sup.nome            AS "unidadeSuperior",
         p.nome              AS "solicitanteNome",
         u.email             AS "solicitanteEmail"
@@ -85,6 +85,10 @@ export async function listar(
         ON ul.id = su.unidade_id
       JOIN legio.tipo_unidade tu
         ON tu.id = ul.tipo_unidade_id
+      LEFT JOIN legio.municipio municipio_local
+        ON municipio_local.id = ul.municipio_id
+      LEFT JOIN legio.uf uf_local
+        ON uf_local.id = municipio_local.id_uf
       LEFT JOIN legio.unidade_legionaria sup
         ON sup.id = ul.unidade_superior_id
       LEFT JOIN legio.usuario u
@@ -307,8 +311,8 @@ async function analisar(
           ul.id::text         AS "unidadeId",
           ul.nome             AS "unidadeNome",
           tu.codigo           AS "unidadeTipo",
-          ul.cidade           AS "unidadeCidade",
-          ul.estado_regiao    AS "unidadeEstado",
+          municipio_local.nome  AS "unidadeCidade",
+          uf_local.nome       AS "unidadeEstado",
           sup.nome            AS "unidadeSuperior",
           p.nome              AS "solicitanteNome",
           u.email             AS "solicitanteEmail"
@@ -317,6 +321,10 @@ async function analisar(
           ON ul.id = su.unidade_id
         JOIN legio.tipo_unidade tu
           ON tu.id = ul.tipo_unidade_id
+        LEFT JOIN legio.municipio municipio_local
+          ON municipio_local.id = ul.municipio_id
+        LEFT JOIN legio.uf uf_local
+          ON uf_local.id = municipio_local.id_uf
         LEFT JOIN legio.unidade_legionaria sup
           ON sup.id = ul.unidade_superior_id
         LEFT JOIN legio.usuario u

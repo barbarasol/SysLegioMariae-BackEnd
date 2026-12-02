@@ -181,8 +181,8 @@ export async function listar(
         ul.id::text                        AS "unidadeId",
         ul.nome                            AS "unidadeNome",
         tu.codigo                          AS "unidadeTipo",
-        ul.cidade,
-        ul.estado_regiao                   AS "estadoRegiao",
+        mun_unidade.nome AS cidade,
+        uf_unidade.nome                   AS "estadoRegiao",
 
         cl.id                              AS "cargoId",
         cl.codigo                          AS "cargoCodigo",
@@ -210,6 +210,11 @@ export async function listar(
 
       JOIN legio.unidade_legionaria ul
         ON ul.id = so.unidade_id
+
+      LEFT JOIN legio.municipio mun_unidade
+        ON mun_unidade.id = ul.municipio_id
+      LEFT JOIN legio.uf uf_unidade
+        ON uf_unidade.id = mun_unidade.id_uf
 
       JOIN legio.tipo_unidade tu
         ON tu.id = ul.tipo_unidade_id
@@ -390,10 +395,12 @@ export async function catalogos(): Promise<{
         ul.id::text AS id,
         ul.nome,
         tu.codigo   AS tipo,
-        ul.cidade
+        mun_catalogo.nome AS cidade
       FROM legio.unidade_legionaria ul
       JOIN legio.tipo_unidade tu
         ON tu.id = ul.tipo_unidade_id
+      LEFT JOIN legio.municipio mun_catalogo
+        ON mun_catalogo.id = ul.municipio_id
       WHERE ul.ativo = TRUE
       ORDER BY tu.ordem_hierarquica NULLS LAST, ul.nome
     `,
