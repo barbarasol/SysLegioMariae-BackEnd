@@ -90,18 +90,126 @@ export async function minhasUnidades(usuarioId: string) {
       AND u.ativo = TRUE
     ORDER BY u.nome`, {usuario});
 }
+/** Campos geográficos da unidade relacionados à própria sede, não à hierarquia. */
+interface UnidadeRelacionadaCatalogo {
+  id: string;
+  nome: string;
+  tipoUnidade: string | null;
+  municipioNome: string | null;
+  subdivisaoNome: string | null;
+  subdivisaoCodigo: string | null;
+  ufSigla: string | null;
+}
+
+/** Rotulo integral, com identificação clara de dados ausentes. */
+function descricaoUnidadeRelacionada(unidade: UnidadeRelacionadaCatalogo): string {
+  const nome = unidade.nome?.trim() || 'UNIDADE SEM NOME';
+  const tipo = unidade.tipoUnidade?.trim() || '';
+  const jaPossuiTipo = tipo !== '' && (
+    nome.toLocaleUpperCase('pt-BR') === tipo.toLocaleUpperCase('pt-BR') ||
+    nome.toLocaleUpperCase('pt-BR').startsWith(`${tipo.toLocaleUpperCase('pt-BR')} `)
+  );
+  const titulo = tipo && !jaPossuiTipo ? `${tipo} ${nome}` : nome;
+  const municipio = unidade.municipioNome?.trim() || 'MUNICÍPIO NÃO INFORMADO';
+  const uf = unidade.ufSigla?.trim() || 'UF NÃO INFORMADA';
+  const codigo = unidade.subdivisaoCodigo?.trim() || '';
+  const nomeSubdivisao = unidade.subdivisaoNome?.trim() || '';
+
+  let subdivisao: string;
+  if (!nomeSubdivisao) {
+    subdivisao = uf.toUpperCase() === 'DF' ? 'RA NÃO INFORMADA' : 'SUBDIVISÃO NÃO INFORMADA';
+  } else if (uf.toUpperCase() === 'DF') {
+    // O codigo pode ser RA-XIII, RA XIII, XIII ou 13. Nao duplicar prefixo.
+    if (/^RA(?:[-\s]|$)/i.test(nomeSubdivisao)) {
+      subdivisao = nomeSubdivisao;
+    } else if (codigo) {
+      const prefixo = /^RA(?:[-\s]|$)/i.test(codigo) ? codigo : `RA-${codigo}`;
+      subdivisao = `${prefixo} ${nomeSubdivisao}`;
+    } else {
+      subdivisao = `RA ${nomeSubdivisao}`;
+    }
+  } else {
+    subdivisao = codigo && !nomeSubdivisao.toUpperCase().startsWith(codigo.toUpperCase())
+      ? `${codigo} ${nomeSubdivisao}`
+      : nomeSubdivisao;
+  }
+
+  return `${titulo} - ${municipio} - ${subdivisao} - ${uf}`;
+}
+
 export async function catalogos(usuarioId:string, unidadeId:string) {
   await autorizado(usuarioId,unidadeId);
-  const [contas,categorias,contrapartes,unidades] = await Promise.all([
+  const [contas,categorias,contrapartes,unidadesBrutas] = await Promise.all([
     consultar(`SELECT id::text AS id,nome,tipo,saldo_inicial AS "saldoInicial" FROM ${S}.tesouraria_conta WHERE unidade_id=:u AND ativo=TRUE ORDER BY nome`,{u:unidadeId}),
     consultar(`SELECT id::text AS id,nome,tipo,grupo FROM ${S}.tesouraria_categoria WHERE ativo=TRUE AND (unidade_id IS NULL OR unidade_id=:u) ORDER BY tipo,ordem,nome`,{u:unidadeId}),
     consultar(`SELECT c.id::text AS id,c.tipo,COALESCE(u.nome,c.nome_externo) AS nome FROM ${S}.tesouraria_contraparte c LEFT JOIN ${S}.unidade_legionaria u ON u.id=c.unidade_relacionada_id WHERE c.unidade_id=:u AND c.ativo=TRUE
       AND NOT EXISTS (SELECT 1 FROM ${S}.tesouraria_fornecedor f
                       WHERE f.contraparte_id=c.id AND f.unidade_id=c.unidade_id)
       ORDER BY nome`,{u:unidadeId}),
-    // Somente nome e identificador: não concede acesso financeiro às demais unidades.
-    consultar(`SELECT id::text AS id,nome FROM ${S}.unidade_legionaria WHERE ativo=TRUE AND status_aprovacao='APROVADA' ORDER BY nome LIMIT 100000`)
+    // A unidade selecionada continua sendo o ID. O nome completo e montado
+    // a partir do municipio e subdivisao DA SEDE da propria unidade.
+    // Se a sede usa exatamente o endereco da igreja e nao tem subdivisao
+    // propria, utiliza a subdivisao da igreja vinculada (dados legados).
+    // Se a unidade tem endereco proprio distinto, NAO atribuir a RA da igreja.
+    consultar<UnidadeRelacionadaCatalogo>(`
+      SELECT
+        ul.id::text AS id,
+        ul.nome,
+        tu.nome AS "tipoUnidade",
+        m.nome AS "municipioNome",
+        sl.nome AS "subdivisaoNome",
+        sl.codigo AS "subdivisaoCodigo",
+        uf.sigla AS "ufSigla"
+      FROM ${S}.unidade_legionaria ul
+      LEFT JOIN ${S}.tipo_unidade tu ON tu.id = ul.tipo_unidade_id
+      LEFT JOIN ${S}.igreja i ON i.id = ul.igreja_id
+      LEFT JOIN ${S}.municipio m ON m.id = ul.municipio_id
+      LEFT JOIN ${S}.uf uf ON uf.id = m.id_uf
+      LEFT JOIN ${S}.subdivisao_local sl ON sl.id = COALESCE(
+        ul.subdivisao_local_id,
+        CASE
+          WHEN i.id_municipio = ul.municipio_id
+            AND i.subdivisao_local_id IS NOT NULL
+            AND (
+              (
+                ul.cep IS NULL AND ul.logradouro IS NULL
+                AND ul.numero_logradouro IS NULL
+                AND ul.complemento IS NULL AND ul.bairro IS NULL
+              )
+              OR (
+                ul.cep IS NOT DISTINCT FROM i.codigo_postal
+                AND ul.logradouro IS NOT DISTINCT FROM i.logradouro
+                AND ul.numero_logradouro IS NOT DISTINCT FROM i.numero_logradouro
+                AND ul.complemento IS NOT DISTINCT FROM i.complemento
+                AND ul.bairro IS NOT DISTINCT FROM i.bairro
+              )
+            )
+          THEN i.subdivisao_local_id
+          ELSE NULL
+        END
+      ) AND sl.municipio_id = ul.municipio_id
+      WHERE ul.ativo = TRUE AND ul.status_aprovacao = 'APROVADA'
+      ORDER BY ul.nome, m.nome, sl.nome, ul.id
+      LIMIT 100000`)
   ]);
+
+  const unidades = unidadesBrutas.map(unidade => {
+    const descricao = descricaoUnidadeRelacionada(unidade);
+    return {
+      id: unidade.id,
+      // nome como rotulo completo preserva compatibilidade com formularios
+      // que ainda usam {{u.nome}}; nomeOriginal guarda o nome sem composicao.
+      nome: descricao,
+      nomeOriginal: unidade.nome,
+      descricao,
+      tipoUnidade: unidade.tipoUnidade,
+      municipioNome: unidade.municipioNome,
+      subdivisaoNome: unidade.subdivisaoNome,
+      subdivisaoCodigo: unidade.subdivisaoCodigo,
+      ufSigla: unidade.ufSigla
+    };
+  });
+
   return { contas,categorias,contrapartes,unidades };
 }
 /** Base historica: uma unica implantacao por unidade, validada no servidor. */
@@ -179,6 +287,10 @@ export async function lancamentos(usuarioId:string,unidadeId:string,reuniaoId:st
   await autorizado(usuarioId,unidadeId);
   return consultar(`SELECT l.id::text AS id,l.reuniao_id::text AS "reuniaoId",l.data_lancamento AS data,
     l.tipo,l.valor,l.finalidade,l.situacao,l.forma_pagamento AS "formaPagamento",
+    l.conta_id::text AS "contaId",
+    l.categoria_id::text AS "categoriaId",
+    l.contraparte_id::text AS "contraparteId",
+    l.observacao,
     cat.nome AS categoria, coalesce(u.nome,cp.nome_externo) AS contraparte, c.nome AS conta
     FROM ${S}.tesouraria_lancamento l
     JOIN ${S}.tesouraria_categoria cat ON cat.id=l.categoria_id
@@ -186,7 +298,7 @@ export async function lancamentos(usuarioId:string,unidadeId:string,reuniaoId:st
     LEFT JOIN ${S}.unidade_legionaria u ON u.id=cp.unidade_relacionada_id
     JOIN ${S}.tesouraria_conta c ON c.id=l.conta_id
     WHERE l.unidade_id=:u AND l.reuniao_id=:r
-    ORDER BY l.data_lancamento DESC,l.id DESC LIMIT 1000`,{u:unidadeId,r:id(reuniaoId)});
+    ORDER BY l.id ASC LIMIT 1000`,{u:unidadeId,r:id(reuniaoId)});
 }
 export async function criarReuniao(usuarioId:string, body: Linha) {
   const unidadeId=id(body.unidadeId,'Unidade'); await autorizado(usuarioId,unidadeId,true);
@@ -281,6 +393,137 @@ export async function criarLancamento(usuarioId:string, body:Linha) {
     return rows[0];
   });
 }
+/**
+ * Atualiza somente os campos financeiros editaveis. Unidade, reuniao,
+ * competencia, contraparte e situacao continuam vinculadas ao registro original.
+ * A view de saldos soma os lancamentos CONFIRMADO diretamente, sem ajuste manual.
+ */
+export async function atualizarLancamento(usuarioId: string, lancamentoId: string, body: Linha) {
+  const unidade = id(body.unidadeId, 'Unidade');
+  const reuniao = id(body.reuniaoId, 'Reunião');
+  const lancamento = id(lancamentoId, 'Lançamento');
+  const usuario = id(usuarioId, 'Usuário');
+  await autorizado(usuario, unidade, true);
+
+  const conta = id(body.contaId, 'Conta');
+  const categoria = id(body.categoriaId, 'Categoria');
+  const dia = data(body.dataLancamento, 'Data do lançamento');
+  const tipo = em(body.tipo, ['RECEITA','DESPESA'] as const, 'Tipo do lançamento');
+  const quantia = valor(body.valor);
+  const finalidade = texto(body.finalidade, 'Finalidade', 3000);
+  const forma = body.formaPagamento
+    ? em(body.formaPagamento, ['PIX','DINHEIRO','TRANSFERENCIA','BOLETO','CARTAO','CHEQUE','OUTRA'] as const, 'Forma de pagamento')
+    : null;
+  const observacao = opcional(body.observacao, 3000);
+
+  return sequelize.transaction(async transaction => {
+    // Mesma ordem de bloqueio utilizada na inclusao: reuniao e depois lancamento.
+    // O fechamento da reuniao fica serializado com a edicao.
+    const reunioes = await consultar<{ dataReuniao: string; status: string }>(`
+      SELECT to_char(data_reuniao, 'YYYY-MM-DD') AS "dataReuniao", status
+      FROM ${S}.tesouraria_reuniao
+      WHERE id = :reuniao AND unidade_id = :unidade
+      FOR UPDATE`, { reuniao, unidade }, transaction);
+    const atualReuniao = reunioes[0];
+    if (!atualReuniao) throw new HttpError(404, 'Reunião não encontrada nesta unidade.');
+    if (atualReuniao.status !== 'ABERTA') {
+      throw new HttpError(409, 'Reunião fechada: não é permitido atualizar lançamentos.');
+    }
+    if (dia > atualReuniao.dataReuniao) {
+      throw new HttpError(400, `A data do lançamento não pode ultrapassar a data da reunião (${atualReuniao.dataReuniao}).`);
+    }
+
+    const lancamentosAtuais = await consultar<{situacao: string}>(`
+      SELECT situacao FROM ${S}.tesouraria_lancamento
+      WHERE id = :lancamento AND unidade_id = :unidade AND reuniao_id = :reuniao
+      FOR UPDATE`, { lancamento, unidade, reuniao }, transaction);
+    if (!lancamentosAtuais.length) throw new HttpError(404, 'Lançamento não encontrado nesta reunião.');
+    if (lancamentosAtuais[0].situacao !== 'CONFIRMADO') {
+      throw new HttpError(409, 'Somente lançamentos confirmados podem ser alterados.');
+    }
+
+    const contas = await consultar<{id: string}>(`
+      SELECT id::text AS id FROM ${S}.tesouraria_conta
+      WHERE id = :conta AND unidade_id = :unidade AND ativo = TRUE
+      LIMIT 1`, {conta, unidade}, transaction);
+    if (!contas.length) throw new HttpError(400, 'Conta inválida ou inativa para esta unidade.');
+
+    const categorias = await consultar<{id: string}>(`
+      SELECT id::text AS id FROM ${S}.tesouraria_categoria
+      WHERE id = :categoria AND tipo = :tipo AND ativo = TRUE
+        AND (unidade_id IS NULL OR unidade_id = :unidade)
+      LIMIT 1`, {categoria, tipo, unidade}, transaction);
+    if (!categorias.length) throw new HttpError(400, 'Categoria incompatível com o tipo ou a unidade.');
+
+    const alterados = await consultar<{id: string}>(`
+      UPDATE ${S}.tesouraria_lancamento
+         SET data_lancamento = :dia,
+             tipo = :tipo,
+             conta_id = :conta,
+             categoria_id = :categoria,
+             valor = :quantia,
+             finalidade = :finalidade,
+             forma_pagamento = :forma,
+             observacao = :observacao,
+             atualizado_por_usuario_id = :usuario,
+             updated_at = now()
+       WHERE id = :lancamento AND unidade_id = :unidade
+         AND reuniao_id = :reuniao AND situacao = 'CONFIRMADO'
+       RETURNING id::text AS id`,
+       { dia, tipo, conta, categoria, quantia, finalidade, forma, observacao,
+         usuario, lancamento, unidade, reuniao }, transaction);
+    if (!alterados.length) throw new HttpError(409, 'O lançamento não está disponível para edição.');
+    return alterados[0];
+  });
+}
+
+/**
+ * Cancelamento logico auditavel: nao deleta nem altera o valor original.
+ * A view de saldos ignora a situacao CANCELADO automaticamente.
+ */
+export async function cancelarLancamento(usuarioId: string, lancamentoId: string, body: Linha) {
+  const unidade = id(body.unidadeId, 'Unidade');
+  const reuniao = id(body.reuniaoId, 'Reunião');
+  const lancamento = id(lancamentoId, 'Lançamento');
+  const usuario = id(usuarioId, 'Usuário');
+  const motivo = texto(body.motivo, 'Motivo do cancelamento', 3000);
+  await autorizado(usuario, unidade, true);
+
+  return sequelize.transaction(async transaction => {
+    const reunioes = await consultar<{status: string}>(`
+      SELECT status FROM ${S}.tesouraria_reuniao
+      WHERE id = :reuniao AND unidade_id = :unidade
+      FOR UPDATE`, { reuniao, unidade }, transaction);
+    if (!reunioes.length) throw new HttpError(404, 'Reunião não encontrada nesta unidade.');
+    if (reunioes[0].status !== 'ABERTA') {
+      throw new HttpError(409, 'Reunião fechada: não é permitido cancelar lançamentos.');
+    }
+
+    const lancamentosAtuais = await consultar<{situacao: string}>(`
+      SELECT situacao FROM ${S}.tesouraria_lancamento
+      WHERE id = :lancamento AND unidade_id = :unidade AND reuniao_id = :reuniao
+      FOR UPDATE`, {lancamento, unidade, reuniao}, transaction);
+    if (!lancamentosAtuais.length) throw new HttpError(404, 'Lançamento não encontrado nesta reunião.');
+    if (lancamentosAtuais[0].situacao !== 'CONFIRMADO') {
+      throw new HttpError(409, 'Este lançamento já foi cancelado ou não está confirmado.');
+    }
+
+    const cancelados = await consultar<{id: string; situacao: string}>(`
+      UPDATE ${S}.tesouraria_lancamento
+         SET situacao = 'CANCELADO',
+             motivo_cancelamento = :motivo,
+             cancelado_por_usuario_id = :usuario,
+             atualizado_por_usuario_id = :usuario,
+             updated_at = now()
+       WHERE id = :lancamento AND unidade_id = :unidade
+         AND reuniao_id = :reuniao AND situacao = 'CONFIRMADO'
+       RETURNING id::text AS id, situacao`,
+      {motivo, usuario, lancamento, unidade, reuniao}, transaction);
+    if (!cancelados.length) throw new HttpError(409, 'Não foi possível cancelar este lançamento.');
+    return cancelados[0];
+  });
+}
+
 export async function fecharReuniao(usuarioId:string, unidadeId:string,reuniaoId:string) {
   if ((await autorizado(usuarioId,unidadeId)) !== 'GESTOR') throw new HttpError(403,'Somente gestor pode fechar uma reunião.');
   const rows=await consultar<{id:string}>(`

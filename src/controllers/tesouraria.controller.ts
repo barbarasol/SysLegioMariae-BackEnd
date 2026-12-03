@@ -20,6 +20,8 @@ export const lancamentos=handler(req=>svc.lancamentos(uid(req),q(req.query.unida
 export const novaReuniao=handler(req=>svc.criarReuniao(uid(req),req.body ?? {}));
 export const novaConta=handler(req=>svc.criarConta(uid(req),req.body ?? {}));
 export const novoLancamento=handler(req=>svc.criarLancamento(uid(req),req.body ?? {}));
+export const editarLancamento=handler(req=>svc.atualizarLancamento(uid(req),String(req.params.id??''),req.body??{}));
+export const cancelarLancamento=handler(req=>svc.cancelarLancamento(uid(req),String(req.params.id??''),req.body??{}));
 export const fechar=handler(req=>svc.fecharReuniao(uid(req),String(req.body?.unidadeId??''),String(req.body?.reuniaoId??'')));
 
 export const consultarSaldoImplantacao=handler(req=>svc.saldoImplantacao(uid(req),q(req.query.unidadeId)));
