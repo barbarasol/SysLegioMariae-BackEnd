@@ -137,7 +137,8 @@ function descricaoUnidadeRelacionada(unidade: UnidadeRelacionadaCatalogo): strin
   return `${titulo} - ${municipio} - ${subdivisao} - ${uf}`;
 }
 
-export async function catalogos(usuarioId:string, unidadeId:string) {
+/** Mantém o catálogo completo para clientes antigos; a nova tela usa consulta sem unidades. */
+export async function catalogos(usuarioId:string, unidadeId:string, incluirUnidades = true) {
   await autorizado(usuarioId,unidadeId);
   const [contas,categorias,contrapartes,unidadesBrutas] = await Promise.all([
     consultar(`SELECT id::text AS id,nome,tipo,saldo_inicial AS "saldoInicial" FROM ${S}.tesouraria_conta WHERE unidade_id=:u AND ativo=TRUE ORDER BY nome`,{u:unidadeId}),
@@ -151,7 +152,7 @@ export async function catalogos(usuarioId:string, unidadeId:string) {
     // Se a sede usa exatamente o endereco da igreja e nao tem subdivisao
     // propria, utiliza a subdivisao da igreja vinculada (dados legados).
     // Se a unidade tem endereco proprio distinto, NAO atribuir a RA da igreja.
-    consultar<UnidadeRelacionadaCatalogo>(`
+    incluirUnidades ? consultar<UnidadeRelacionadaCatalogo>(`
       SELECT
         ul.id::text AS id,
         ul.nome,
@@ -190,7 +191,7 @@ export async function catalogos(usuarioId:string, unidadeId:string) {
       ) AND sl.municipio_id = ul.municipio_id
       WHERE ul.ativo = TRUE AND ul.status_aprovacao = 'APROVADA'
       ORDER BY ul.nome, m.nome, sl.nome, ul.id
-      LIMIT 100000`)
+      LIMIT 100000`) : Promise.resolve([] as UnidadeRelacionadaCatalogo[])
   ]);
 
   const unidades = unidadesBrutas.map(unidade => {
@@ -212,6 +213,115 @@ export async function catalogos(usuarioId:string, unidadeId:string) {
 
   return { contas,categorias,contrapartes,unidades };
 }
+/**
+ * Busca por nome (inclusive sem acentos) para escolher a unidade relacionada.
+ * Não concede acesso financeiro à unidade encontrada: valida a autorização
+ * financeira apenas da unidade da Tesouraria selecionada na tela.
+ * O identificador enviado no lançamento continua sendo o id de unidade_legionaria.
+ */
+export async function pesquisarUnidadesRelacionadas(
+  usuarioId: string,
+  unidadeId: string,
+  nomePesquisado: string
+) {
+  const unidade = id(unidadeId, 'Unidade da Tesouraria');
+  await autorizado(usuarioId, unidade);
+
+  const nome = texto(nomePesquisado, 'Nome da unidade', 200);
+  // A entrada e a coluna do PostgreSQL devem seguir a mesma normalização.
+  // Ex.: "MAE DO BOM CONSELHO" encontra "MÃE DO BOM CONSELHO".
+  const nomeNormalizado = nome
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+
+  if (nomeNormalizado.length < 2) {
+    throw new HttpError(400, 'Informe pelo menos 2 caracteres do nome da unidade.');
+  }
+
+  const unidades = await consultar<UnidadeRelacionadaCatalogo>(`
+    SELECT
+      ul.id::text AS id,
+      ul.nome,
+      tu.codigo AS "tipoUnidade",
+      m.nome AS "municipioNome",
+      sl.nome AS "subdivisaoNome",
+      sl.codigo AS "subdivisaoCodigo",
+      uf.sigla AS "ufSigla"
+    FROM ${S}.unidade_legionaria ul
+    LEFT JOIN ${S}.tipo_unidade tu ON tu.id = ul.tipo_unidade_id
+    LEFT JOIN ${S}.igreja i ON i.id = ul.igreja_id
+    LEFT JOIN ${S}.municipio m ON m.id = ul.municipio_id
+    LEFT JOIN ${S}.uf uf ON uf.id = m.id_uf
+    LEFT JOIN ${S}.subdivisao_local sl ON sl.id = COALESCE(
+      ul.subdivisao_local_id,
+      CASE
+        WHEN i.id_municipio = ul.municipio_id
+          AND i.subdivisao_local_id IS NOT NULL
+          AND (
+            (
+              ul.cep IS NULL AND ul.logradouro IS NULL
+              AND ul.numero_logradouro IS NULL
+              AND ul.complemento IS NULL AND ul.bairro IS NULL
+            ) OR (
+              ul.cep IS NOT DISTINCT FROM i.codigo_postal
+              AND ul.logradouro IS NOT DISTINCT FROM i.logradouro
+              AND ul.numero_logradouro IS NOT DISTINCT FROM i.numero_logradouro
+              AND ul.complemento IS NOT DISTINCT FROM i.complemento
+              AND ul.bairro IS NOT DISTINCT FROM i.bairro
+            )
+          )
+        THEN i.subdivisao_local_id
+        ELSE NULL
+      END
+    ) AND sl.municipio_id = ul.municipio_id
+    CROSS JOIN LATERAL (
+      SELECT
+        BTRIM(REGEXP_REPLACE(
+          TRANSLATE(
+            LOWER(TRANSLATE(COALESCE(ul.nome, ''),
+              'ÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇ', 'AAAAAEEEEIIIIOOOOOUUUUC')),
+            'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc'
+          ), '[^a-z0-9]+', ' ', 'g'
+        )) AS nome_busca,
+        BTRIM(REGEXP_REPLACE(
+          TRANSLATE(
+            LOWER(TRANSLATE(CONCAT_WS(' ',
+              ul.nome_reduzido,
+              CONCAT_WS(' ', tu.nome, ul.nome),
+              CONCAT_WS(' ', tu.codigo, ul.nome)
+            ), 'ÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇ', 'AAAAAEEEEIIIIOOOOOUUUUC')),
+            'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc'
+          ), '[^a-z0-9]+', ' ', 'g'
+        )) AS nomes_alternativos_busca
+    ) busca
+    WHERE ul.ativo IS TRUE
+      AND (
+        POSITION(:nome IN busca.nome_busca) > 0
+        OR POSITION(:nome IN busca.nomes_alternativos_busca) > 0
+      )
+    ORDER BY
+      CASE
+        WHEN busca.nome_busca = :nome THEN 0
+        WHEN busca.nome_busca LIKE :prefixo THEN 1
+        WHEN POSITION(:nome IN busca.nome_busca) > 0 THEN 2
+        ELSE 3
+      END,
+      ul.nome, m.nome, sl.nome, ul.id
+    LIMIT 60`, {
+      nome: nomeNormalizado,
+      prefixo: `${nomeNormalizado}%`
+    });
+
+  return unidades.map(item => ({
+    ...item,
+    descricao: descricaoUnidadeRelacionada(item)
+  }));
+}
+
 /** Base historica: uma unica implantacao por unidade, validada no servidor. */
 export async function saldoImplantacao(usuarioId: string, unidadeId: string) {
   const unidade = id(unidadeId, 'Unidade');
@@ -291,11 +401,21 @@ export async function lancamentos(usuarioId:string,unidadeId:string,reuniaoId:st
     l.categoria_id::text AS "categoriaId",
     l.contraparte_id::text AS "contraparteId",
     l.observacao,
-    cat.nome AS categoria, coalesce(u.nome,cp.nome_externo) AS contraparte, c.nome AS conta
+    cat.nome AS categoria,
+    CASE
+      WHEN u.id IS NULL THEN cp.nome_externo
+      WHEN NULLIF(BTRIM(tu.codigo), '') IS NULL THEN u.nome
+      WHEN UPPER(BTRIM(u.nome)) = UPPER(BTRIM(tu.codigo))
+        OR UPPER(BTRIM(u.nome)) LIKE UPPER(BTRIM(tu.codigo)) || ' %'
+        THEN u.nome
+      ELSE CONCAT(BTRIM(tu.codigo), ' ', BTRIM(u.nome))
+    END AS contraparte,
+    c.nome AS conta
     FROM ${S}.tesouraria_lancamento l
     JOIN ${S}.tesouraria_categoria cat ON cat.id=l.categoria_id
     JOIN ${S}.tesouraria_contraparte cp ON cp.id=l.contraparte_id
     LEFT JOIN ${S}.unidade_legionaria u ON u.id=cp.unidade_relacionada_id
+    LEFT JOIN ${S}.tipo_unidade tu ON tu.id=u.tipo_unidade_id
     JOIN ${S}.tesouraria_conta c ON c.id=l.conta_id
     WHERE l.unidade_id=:u AND l.reuniao_id=:r
     ORDER BY l.id ASC LIMIT 1000`,{u:unidadeId,r:id(reuniaoId)});
@@ -369,16 +489,100 @@ export async function criarLancamento(usuarioId:string, body:Linha) {
     if (dia > reuniao.dataReuniao) {
       throw new HttpError(400, `A data do lançamento não pode ultrapassar a data da reunião (${reuniao.dataReuniao}). Registre a movimentação na reunião seguinte.`);
     }
-    let contraparteId:string;
-    if(body.contraparteId) contraparteId=id(body.contraparteId,'Fonte');
-    else {
-      const relacionada=body.unidadeRelacionadaId ? id(body.unidadeRelacionadaId,'Unidade relacionada') : null;
-      const nome=relacionada ? null : texto(body.nomeExterno,'Fonte externa',200);
-      const rows=await consultar<{id:string}>(`
-        INSERT INTO ${S}.tesouraria_contraparte (unidade_id,tipo,unidade_relacionada_id,nome_externo)
-        VALUES (:u,:tipo,:relacionada,:nome) RETURNING id::text AS id`,
-        {u:unidadeId,tipo:relacionada?'UNIDADE':'EXTERNA',relacionada,nome},transaction);
-      contraparteId=rows[0].id;
+    // Validacoes funcionais antes de executar INSERTs, com mensagens claras ao cliente.
+    const contas = await consultar<{ id: string }>(`
+      SELECT id::text AS id FROM ${S}.tesouraria_conta
+      WHERE id = :conta AND unidade_id = :u AND ativo = TRUE
+      LIMIT 1`, {conta: contaId, u: unidadeId}, transaction);
+    if (!contas.length) {
+      throw new HttpError(400, 'A conta selecionada não pertence à unidade ou está inativa.');
+    }
+
+    const categorias = await consultar<{ id: string }>(`
+      SELECT id::text AS id FROM ${S}.tesouraria_categoria
+      WHERE id = :categoria AND tipo = :tipo AND ativo = TRUE
+        AND (unidade_id IS NULL OR unidade_id = :u)
+      LIMIT 1`, {categoria: categoriaId, tipo, u: unidadeId}, transaction);
+    if (!categorias.length) {
+      throw new HttpError(400, 'A categoria selecionada é inválida, inativa ou não corresponde ao tipo RECEITA/DESPESA.');
+    }
+
+    let contraparteId: string;
+
+    if (body.contraparteId) {
+      contraparteId = id(body.contraparteId, 'Fonte');
+      const existentes = await consultar<{ id: string }>(`
+        SELECT id::text AS id FROM ${S}.tesouraria_contraparte
+        WHERE id = :contraparte AND unidade_id = :u AND ativo = TRUE
+        LIMIT 1`, { contraparte: contraparteId, u: unidadeId }, transaction);
+      if (!existentes.length) {
+        throw new HttpError(400, 'A fonte pagadora/recebedora não pertence à unidade ou está inativa.');
+      }
+
+    } else if (body.unidadeRelacionadaId) {
+      const relacionada = id(body.unidadeRelacionadaId, 'Unidade relacionada');
+
+      const unidadesRelacionadas = await consultar<{ id: string }>(`
+        SELECT id::text AS id FROM ${S}.unidade_legionaria
+        WHERE id = :relacionada AND ativo = TRUE LIMIT 1`,
+        { relacionada }, transaction);
+      if (!unidadesRelacionadas.length) {
+        throw new HttpError(400, 'A unidade relacionada não existe ou está inativa.');
+      }
+
+      // O cadastro de uma contraparte UNIDADE é compartilhado por vários
+      // lançamentos. Serializar a operação por unidade proprietária evita que
+      // duas inclusões simultâneas tentem criar o mesmo vínculo.
+      await consultar(`
+        SELECT pg_advisory_xact_lock(59324, CAST(:u AS integer)) AS bloqueio`,
+        { u: unidadeId }, transaction);
+
+      const jaCadastradas = await consultar<{ id: string; ativo: boolean }>(`
+        SELECT id::text AS id, ativo
+          FROM ${S}.tesouraria_contraparte
+         WHERE unidade_id = :u
+           AND unidade_relacionada_id = :relacionada
+           AND tipo = 'UNIDADE'
+         ORDER BY id
+         LIMIT 1
+         FOR UPDATE`,
+        { u: unidadeId, relacionada }, transaction);
+
+      if (jaCadastradas.length) {
+        contraparteId = jaCadastradas[0].id;
+        if (!jaCadastradas[0].ativo) {
+          await consultar(`
+            UPDATE ${S}.tesouraria_contraparte
+               SET ativo = TRUE, updated_at = now()
+             WHERE id = :contraparte AND unidade_id = :u
+             RETURNING id`,
+            { contraparte: contraparteId, u: unidadeId }, transaction);
+        }
+      } else {
+        const criadas = await consultar<{ id: string }>(`
+          INSERT INTO ${S}.tesouraria_contraparte
+            (unidade_id, tipo, unidade_relacionada_id, nome_externo)
+          VALUES (:u, 'UNIDADE', :relacionada, NULL)
+          RETURNING id::text AS id`,
+          { u: unidadeId, relacionada }, transaction);
+        if (!criadas.length) {
+          throw new HttpError(500, 'Não foi possível identificar a unidade pagadora/recebedora.');
+        }
+        contraparteId = criadas[0].id;
+      }
+
+    } else {
+      const nome = texto(body.nomeExterno, 'Fonte externa', 200);
+      const criadas = await consultar<{ id: string }>(`
+        INSERT INTO ${S}.tesouraria_contraparte
+          (unidade_id, tipo, unidade_relacionada_id, nome_externo)
+        VALUES (:u, 'EXTERNA', NULL, :nome)
+        RETURNING id::text AS id`,
+        { u: unidadeId, nome }, transaction);
+      if (!criadas.length) {
+        throw new HttpError(500, 'Não foi possível criar a fonte pagadora/recebedora.');
+      }
+      contraparteId = criadas[0].id;
     }
     const rows=await consultar<{id:string}>(`
       INSERT INTO ${S}.tesouraria_lancamento

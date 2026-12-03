@@ -5,6 +5,7 @@ const router=Router();
 router.use(authMiddleware);
 router.get('/unidades',c.unidades);
 router.get('/catalogos',c.catalogos);
+router.get('/unidades-relacionadas',c.pesquisarUnidadesRelacionadas);
 router.get('/fornecedores',c.fornecedores);
 router.post('/fornecedores',c.novoFornecedor);
 router.put('/fornecedores/:id',c.editarFornecedor);

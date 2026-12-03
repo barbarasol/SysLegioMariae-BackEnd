@@ -14,7 +14,8 @@ function handler(fn:(req:AuthenticatedRequest)=>Promise<unknown>) {
   };
 }
 export const unidades=handler(req=>svc.minhasUnidades(uid(req)));
-export const catalogos=handler(req=>svc.catalogos(uid(req),q(req.query.unidadeId)));
+export const catalogos=handler(req=>svc.catalogos(uid(req),q(req.query.unidadeId),q(req.query.incluirUnidades)!=='false'));
+export const pesquisarUnidadesRelacionadas=handler(req=>svc.pesquisarUnidadesRelacionadas(uid(req),q(req.query.unidadeId),q(req.query.nome)));
 export const reunioes=handler(req=>svc.listarReunioes(uid(req),q(req.query.unidadeId)));
 export const lancamentos=handler(req=>svc.lancamentos(uid(req),q(req.query.unidadeId),q(req.query.reuniaoId)));
 export const novaReuniao=handler(req=>svc.criarReuniao(uid(req),req.body ?? {}));
