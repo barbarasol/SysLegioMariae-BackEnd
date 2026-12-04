@@ -20,6 +20,7 @@ import igrejaEdicaoRouter from './routes/igreja-edicao.routes.js';
 import controleVersaoRouter from './routes/controle-versao.routes.js';
 import mapaMundialRoutes from './routes/mapa-mundial.routes.js';
 import tesourariaRoutes from './routes/tesouraria.routes.js';
+import frequenciaRoutes from './routes/frequencia.routes.js';
 
 
 dotenv.config();
@@ -96,6 +97,10 @@ app.use('/api/unidade-visitas', unidadeVisitasRouter);
 app.use('/api/unidade-institucional', unidadeInstitucionalRouter);
 app.use('/api/mapa-mundial', mapaMundialRoutes);
 app.use('/api/tesouraria', tesourariaRoutes);
+
+app.use(
+  '/api/frequencia', frequenciaRoutes
+)
 
 app.use(
   errorMiddleware
