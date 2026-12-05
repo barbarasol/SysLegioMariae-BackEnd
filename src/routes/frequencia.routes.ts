@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   buscarToken,
   gerarToken,
+  unidadesRecepcao,
   listarPresencas,
   reemitirToken,
   registrarPresenca,
@@ -30,6 +31,7 @@ router.post('/token/:token/presenca', registrarPresenca);
    A tela que exibe o QR roda no computador, com login.
    ============================================================ */
 
+router.get('/unidades-recepcao', authMiddleware, unidadesRecepcao);
 router.post('/token', authMiddleware, gerarToken);
 
 router.get('/token-do-dia', authMiddleware, tokenDoDia);

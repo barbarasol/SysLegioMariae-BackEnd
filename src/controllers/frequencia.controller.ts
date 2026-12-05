@@ -29,6 +29,22 @@ function usuarioAutenticado(req: AuthenticatedRequest): string {
 }
 
 /**
+ * GET /api/frequencia/unidades-recepcao
+ * Informa unidades autorizadas e confirma o papel PLATFORM_OWNER no banco.
+ */
+export async function unidadesRecepcao(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    res.json(await frequenciaService.unidadesRecepcao(usuarioAutenticado(req)));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * POST /api/frequencia/token
  * Gera (ou reaproveita) o QR do dia para uma unidade.
  * Requer login: e a tela da recepcao.
@@ -136,7 +152,7 @@ export async function listarPresencas(
   try {
     const token = String(req.params.token ?? '');
 
-    res.json(await frequenciaService.listarPresencas(token));
+    res.json(await frequenciaService.listarPresencas(token, usuarioAutenticado(req)));
   } catch (error) {
     next(error);
   }
@@ -182,7 +198,8 @@ export async function tokenDoDia(
 
     const token = await frequenciaService.tokenDoDia(
       unidadeReuniaoId,
-      data
+      data,
+      usuarioAutenticado(req)
     );
 
     if (!token) {

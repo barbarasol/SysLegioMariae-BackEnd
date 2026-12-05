@@ -48,6 +48,100 @@ function texto(valor: unknown): string | null {
   return limpo === '' ? null : limpo;
 }
 
+/**
+ * A identidade e o papel global sao consultados do banco para cada operacao.
+ * O cliente nao informa se e PLATFORM_OWNER.
+ */
+async function ehPlatformOwner(usuarioId: string): Promise<boolean> {
+  if (!/^[1-9]\d*$/.test(usuarioId)) {
+    throw new HttpError(401, 'Sessao nao autenticada.');
+  }
+  const rows = await sequelize.query<{ autorizado: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.usuario usuario
+      JOIN legio.usuario_perfil_global upg
+        ON upg.usuario_id = usuario.id
+      JOIN legio.perfil_acesso pa ON pa.id = upg.perfil_id
+      WHERE usuario.id = CAST(:usuarioId AS bigint)
+        AND usuario.status = 'ATIVO'
+        AND pa.codigo = 'PLATFORM_OWNER'
+        AND pa.escopo = 'GLOBAL'
+        AND pa.ativo = TRUE
+    ) AS autorizado
+  `, { replacements: { usuarioId }, type: QueryTypes.SELECT });
+  return rows[0]?.autorizado === true;
+}
+
+/**
+ * Lista de unidades da recepcao baseada no mesmo vinculo usado por
+ * auth.me(): legio.vw_usuario_unidade_perfil. O owner tem escopo global.
+ */
+export async function unidadesRecepcao(usuarioId: string): Promise<{
+  platformOwner: boolean;
+  unidades: Array<{ id: string; nome: string; tipo: string }>;
+}> {
+  const platformOwner = await ehPlatformOwner(usuarioId);
+  const unidades = await sequelize.query<{
+    id: string;
+    nome: string;
+    tipo: string;
+  }>(`
+    SELECT ul.id::text AS id,
+           ul.nome,
+           tu.codigo AS tipo
+      FROM legio.unidade_legionaria ul
+      JOIN legio.tipo_unidade tu ON tu.id = ul.tipo_unidade_id
+     WHERE ul.ativo = TRUE
+       AND (
+         :platformOwner = TRUE
+         OR EXISTS (
+           SELECT 1 FROM legio.vw_usuario_unidade_perfil v
+            WHERE v.usuario_id = CAST(:usuarioId AS bigint)
+              AND v.unidade_id = ul.id
+              AND v.ativo = TRUE
+         )
+       )
+     ORDER BY ul.nome, ul.id
+  `, {
+    replacements: { platformOwner, usuarioId },
+    type: QueryTypes.SELECT
+  });
+  return { platformOwner, unidades };
+}
+
+/**
+ * A unidade precisa estar vinculada ao usuario, exceto para PLATFORM_OWNER.
+ * A checagem ocorre no servidor antes de ler, emitir ou revogar QR de recepcao.
+ */
+async function autorizarRecepcao(usuarioId: string, unidadeReuniaoId: string): Promise<void> {
+  if (!/^[1-9]\d*$/.test(unidadeReuniaoId)) {
+    throw new HttpError(400, 'Unidade invalida.');
+  }
+  const platformOwner = await ehPlatformOwner(usuarioId);
+  const rows = await sequelize.query<{ autorizado: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.unidade_legionaria ul
+      WHERE ul.id = CAST(:unidadeId AS bigint)
+        AND ul.ativo = TRUE
+        AND (
+          :platformOwner = TRUE
+          OR EXISTS (
+            SELECT 1 FROM legio.vw_usuario_unidade_perfil v
+            WHERE v.usuario_id = CAST(:usuarioId AS bigint)
+              AND v.unidade_id = ul.id
+              AND v.ativo = TRUE
+          )
+        )
+    ) AS autorizado
+  `, {
+    replacements: { usuarioId, unidadeId: unidadeReuniaoId, platformOwner },
+    type: QueryTypes.SELECT
+  });
+  if (rows[0]?.autorizado !== true) {
+    throw new HttpError(403, 'Voce nao possui autorizacao para operar a chamada desta unidade.');
+  }
+}
+
 /** O token e guardado em hash, como os refresh tokens. */
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -76,6 +170,8 @@ export async function gerarToken(
       'A data deve estar no formato AAAA-MM-DD.'
     );
   }
+
+  await autorizarRecepcao(usuarioId, unidadeReuniaoId);
 
   const unidades = await sequelize.query<{
     id: string;
@@ -187,7 +283,8 @@ export async function gerarToken(
  */
 export async function tokenDoDia(
   unidadeReuniaoId: string,
-  dataReuniao: string
+  dataReuniao: string,
+  usuarioId: string
 ): Promise<TokenAtivo | null> {
 
   if (!/^\d+$/.test(unidadeReuniaoId)) {
@@ -200,6 +297,8 @@ export async function tokenDoDia(
       'A data deve estar no formato AAAA-MM-DD.'
     );
   }
+
+  await autorizarRecepcao(usuarioId, unidadeReuniaoId);
 
   const linhas = await sequelize.query<{ token_codigo: string | null }>(
     `
@@ -239,6 +338,8 @@ export async function reemitirToken(
   dataReuniao: string,
   usuarioId: string
 ): Promise<TokenAtivo> {
+
+  await autorizarRecepcao(usuarioId, unidadeReuniaoId);
 
   await sequelize.query(
     `
@@ -353,6 +454,16 @@ export async function revogarToken(
   if (!/^\d+$/.test(tokenId)) {
     throw new HttpError(400, 'Informe um token valido.');
   }
+
+  const tokenUnidades = await sequelize.query<{ unidadeReuniaoId: string }>(`
+    SELECT unidade_reuniao_id::text AS "unidadeReuniaoId"
+      FROM legio.frequencia_token
+     WHERE id = CAST(:tokenId AS bigint)
+     LIMIT 1
+  `, { replacements: { tokenId }, type: QueryTypes.SELECT });
+
+  if (!tokenUnidades.length) throw new HttpError(404, 'Token nao encontrado.');
+  await autorizarRecepcao(usuarioId, tokenUnidades[0].unidadeReuniaoId);
 
   const resultado = await sequelize.query(
     `
@@ -630,10 +741,12 @@ export async function registrarPresenca(
 
 /** Lista de presencas de uma reuniao, para a tela da recepcao. */
 export async function listarPresencas(
-  tokenBruto: string
+  tokenBruto: string,
+  usuarioId: string
 ): Promise<PresencaRegistrada[]> {
 
   const dadosToken = await buscarToken(tokenBruto);
+  await autorizarRecepcao(usuarioId, dadosToken.unidadeReuniaoId);
 
   return sequelize.query<PresencaRegistrada>(
     `
