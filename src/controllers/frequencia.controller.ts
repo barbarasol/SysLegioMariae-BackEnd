@@ -236,3 +236,31 @@ export async function reemitirToken(
     next(error);
   }
 }
+
+/** GET /api/frequencia/historico - listagem autenticada de reuniao anterior. */
+export async function consultarHistorico(
+  req: AuthenticatedRequest, res: Response, next: NextFunction
+): Promise<void> {
+  try {
+    const unidadeReuniaoId = queryString(req.query.unidadeReuniaoId) ?? '';
+    const dataReuniao = queryString(req.query.data) ?? '';
+    res.json(await frequenciaService.consultarFrequenciaHistorica(
+      unidadeReuniaoId, dataReuniao, usuarioAutenticado(req)
+    ));
+  } catch (error) { next(error); }
+}
+
+/** POST /api/frequencia/historico - gravacao autenticada de frequencia passada. */
+export async function salvarHistorico(
+  req: AuthenticatedRequest, res: Response, next: NextFunction
+): Promise<void> {
+  try {
+    const corpo = req.body ?? {};
+    res.json(await frequenciaService.salvarFrequenciaHistorica(
+      String(corpo.unidadeReuniaoId ?? ''),
+      String(corpo.dataReuniao ?? ''),
+      usuarioAutenticado(req),
+      corpo.lancamentos
+    ));
+  } catch (error) { next(error); }
+}

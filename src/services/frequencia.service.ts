@@ -142,6 +142,229 @@ async function autorizarRecepcao(usuarioId: string, unidadeReuniaoId: string): P
   }
 }
 
+/** Data civil de Brasilia: as regras nao dependem do fuso do servidor. */
+function hojeBrasilia(): string {
+  const campos = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric',
+    month: '2-digit', day: '2-digit'
+  }).formatToParts(new Date());
+  const valor = (tipo: string) => campos.find(campo => campo.type === tipo)?.value ?? '';
+  return `${valor('year')}-${valor('month')}-${valor('day')}`;
+}
+
+/** Verifica tambem datas inexistentes (ex.: 31/02). */
+function dataCivilValida(dataReuniao: string): boolean {
+  if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(dataReuniao)) return false;
+  const data = new Date(`${dataReuniao}T12:00:00.000Z`);
+  return !Number.isNaN(data.getTime()) &&
+    data.toISOString().slice(0, 10) === dataReuniao;
+}
+
+function exigirDataHistorica(dataReuniao: string): void {
+  if (!dataCivilValida(dataReuniao)) {
+    throw new HttpError(400, 'Informe uma data real no formato AAAA-MM-DD.');
+  }
+  if (dataReuniao >= hojeBrasilia()) {
+    throw new HttpError(400, 'O lancamento manual e exclusivo de reunioes anteriores a hoje.');
+  }
+}
+
+function exigirDiaAtualParaQr(dataReuniao: string): void {
+  if (!dataCivilValida(dataReuniao) || dataReuniao !== hojeBrasilia()) {
+    throw new HttpError(400, 'O QR Code somente pode ser gerado na data atual da reuniao. Para datas passadas use a frequencia manual.');
+  }
+}
+
+/** A unidade contabil da frequencia segue a mesma regra da geracao de QR. */
+async function unidadeVinculoFrequencia(unidadeReuniaoId: string): Promise<string> {
+  const linhas = await sequelize.query<{ unidadeId: string }>(`
+    SELECT COALESCE(ul.unidade_superior_id, ul.id)::text AS "unidadeId"
+      FROM legio.unidade_legionaria ul
+     WHERE ul.id = CAST(:unidadeReuniaoId AS bigint) AND ul.ativo = TRUE
+     LIMIT 1
+  `, { replacements: { unidadeReuniaoId }, type: QueryTypes.SELECT });
+  if (!linhas[0]) throw new HttpError(404, 'Unidade nao encontrada ou inativa.');
+  return linhas[0].unidadeId;
+}
+
+export interface LinhaFrequenciaHistorica {
+  membroId: string;
+  nome: string;
+  nomePreferido: string | null;
+  vinculoAtivo: boolean;
+  registroId: string | null;
+  chamada: CodigoChamada | null;
+  observacao: string | null;
+}
+
+/** Consulta os membros atuais e ex-vinculados a unidade, incluindo registros historicos. */
+export async function consultarFrequenciaHistorica(
+  unidadeReuniaoId: string, dataReuniao: string, usuarioId: string
+): Promise<{ dataReuniao: string; unidadeReuniaoId: string; membros: LinhaFrequenciaHistorica[] }> {
+  exigirDataHistorica(dataReuniao);
+  await autorizarRecepcao(usuarioId, unidadeReuniaoId);
+  const unidadeId = await unidadeVinculoFrequencia(unidadeReuniaoId);
+  const membros = await sequelize.query<LinhaFrequenciaHistorica>(`
+    SELECT m.id::text AS "membroId", p.nome,
+           p.nome_preferido AS "nomePreferido",
+           EXISTS (
+             SELECT 1 FROM legio.membro_unidade mu
+             WHERE mu.membro_id = m.id
+               AND mu.unidade_id = CAST(:unidadeId AS bigint)
+               AND mu.ativo = TRUE
+           ) AND m.status = 'ATIVO' AS "vinculoAtivo",
+           fr.id::text AS "registroId", fr.chamada,
+           fr.observacao
+      FROM legio.membro m
+      JOIN legio.pessoa p ON p.id = m.pessoa_id
+      LEFT JOIN LATERAL (
+        SELECT f.id, f.chamada, f.observacao
+          FROM legio.frequencia_reuniao f
+         WHERE f.unidade_reuniao_id = CAST(:unidadeReuniaoId AS bigint)
+           AND f.data_reuniao = CAST(:dataReuniao AS date)
+           AND f.membro_id = m.id
+         ORDER BY f.id DESC LIMIT 1
+      ) fr ON TRUE
+     WHERE EXISTS (
+       SELECT 1 FROM legio.membro_unidade mu
+        WHERE mu.membro_id = m.id
+          AND mu.unidade_id = CAST(:unidadeId AS bigint)
+     ) OR fr.id IS NOT NULL
+     ORDER BY p.nome, m.id
+     LIMIT 3000
+  `, {
+    replacements: { unidadeId, unidadeReuniaoId, dataReuniao },
+    type: QueryTypes.SELECT
+  });
+  return { dataReuniao, unidadeReuniaoId, membros };
+}
+
+/**
+ * Grava uma selecao de chamadas historicas sob autenticacao e autorizacao de unidade.
+ * Nao depende de QR/token. Um lock por unidade/data evita insercao concorrente duplicada.
+ * Registros ja existentes sao atualizados sem alterar autoria e momento do cadastro.
+ */
+export async function salvarFrequenciaHistorica(
+  unidadeReuniaoId: string,
+  dataReuniao: string,
+  usuarioId: string,
+  lancamentos: unknown
+): Promise<{ salvos: number }> {
+  exigirDataHistorica(dataReuniao);
+  await autorizarRecepcao(usuarioId, unidadeReuniaoId);
+  if (!Array.isArray(lancamentos) || !lancamentos.length || lancamentos.length > 1000) {
+    throw new HttpError(400, 'Selecione entre 1 e 1000 registros para salvar.');
+  }
+  const vistos = new Set<string>();
+  const entradas = lancamentos.map((item: unknown) => {
+    if (!item || typeof item !== 'object') {
+      throw new HttpError(400, 'Registro de frequencia invalido.');
+    }
+    const entrada = item as Record<string, unknown>;
+    const membroId = String(entrada.membroId ?? '').trim();
+    const chamada = String(entrada.chamada ?? '').trim().toUpperCase();
+    if (!/^[1-9]\d*$/.test(membroId) || vistos.has(membroId)) {
+      throw new HttpError(400, 'Membro invalido ou repetido no envio.');
+    }
+    vistos.add(membroId);
+    if (!CHAMADAS.includes(chamada as CodigoChamada)) {
+      throw new HttpError(400, 'Informe Compareceu, Justificou, Visita ou Faltou.');
+    }
+    const observacao = entrada.observacao == null ? null : String(entrada.observacao).trim();
+    if (observacao && observacao.length > 500) {
+      throw new HttpError(400, 'A observacao deve ter ate 500 caracteres.');
+    }
+    return { membroId, chamada: chamada as CodigoChamada, observacao: observacao || null };
+  });
+
+  const unidadeId = await unidadeVinculoFrequencia(unidadeReuniaoId);
+  return sequelize.transaction(async transaction => {
+    await sequelize.query(`
+      SELECT pg_advisory_xact_lock(hashtext(CAST(:chave AS text))::bigint) AS bloqueio
+    `, {
+      replacements: { chave: `frequencia:${unidadeReuniaoId}:${dataReuniao}` },
+      type: QueryTypes.SELECT, transaction
+    });
+    for (const registro of entradas) {
+      const membros = await sequelize.query<{ nome: string }>(`
+        SELECT p.nome
+          FROM legio.membro m
+          JOIN legio.pessoa p ON p.id = m.pessoa_id
+         WHERE m.id = CAST(:membroId AS bigint)
+           AND (
+             EXISTS (
+               SELECT 1 FROM legio.membro_unidade mu
+                WHERE mu.membro_id = m.id
+                  AND mu.unidade_id = CAST(:unidadeId AS bigint)
+             )
+             OR EXISTS (
+               SELECT 1 FROM legio.frequencia_reuniao fr
+                WHERE fr.unidade_reuniao_id = CAST(:unidadeReuniaoId AS bigint)
+                  AND fr.data_reuniao = CAST(:dataReuniao AS date)
+                  AND fr.membro_id = m.id
+             )
+           ) LIMIT 1
+      `, {
+        replacements: {
+          membroId: registro.membroId, unidadeId, unidadeReuniaoId, dataReuniao
+        }, type: QueryTypes.SELECT, transaction
+      });
+      if (!membros[0]) {
+        throw new HttpError(400, 'Um membro enviado nao pertence a unidade selecionada.');
+      }
+      const existentes = await sequelize.query<{ id: string }>(`
+        SELECT fr.id::text AS id FROM legio.frequencia_reuniao fr
+         WHERE fr.unidade_reuniao_id = CAST(:unidadeReuniaoId AS bigint)
+           AND fr.data_reuniao = CAST(:dataReuniao AS date)
+           AND fr.membro_id = CAST(:membroId AS bigint)
+         ORDER BY fr.id DESC LIMIT 1 FOR UPDATE
+      `, {
+        replacements: {
+          unidadeReuniaoId, dataReuniao, membroId: registro.membroId
+        }, type: QueryTypes.SELECT, transaction
+      });
+      if (existentes[0]) {
+        await sequelize.query(`
+          UPDATE legio.frequencia_reuniao
+             SET chamada = :chamada, observacao = :observacao
+           WHERE id = CAST(:registroId AS bigint)
+        `, {
+          replacements: {
+            registroId: existentes[0].id,
+            chamada: registro.chamada, observacao: registro.observacao
+          }, transaction
+        });
+      } else {
+        await sequelize.query(`
+          INSERT INTO legio.frequencia_reuniao (
+            unidade_reuniao_id, unidade_id, data_reuniao, numero_chamada,
+            cargo_id, chamada, observacao, usuario_cadastro_id,
+            token_liberacao, frequencia_token_id, membro_id, nome_informado, visitante
+          ) VALUES (
+            CAST(:unidadeReuniaoId AS bigint), CAST(:unidadeId AS bigint),
+            CAST(:dataReuniao AS date),
+            (
+              SELECT count(DISTINCT numero_chamada) + 1
+                FROM legio.frequencia_reuniao
+               WHERE unidade_reuniao_id = CAST(:unidadeReuniaoId AS bigint)
+                 AND data_reuniao = CAST(:dataReuniao AS date)
+            ),
+            NULL, :chamada, :observacao, CAST(:usuarioId AS bigint),
+            NULL, NULL, CAST(:membroId AS bigint), :nome, FALSE
+          )
+        `, {
+          replacements: {
+            unidadeReuniaoId, unidadeId, dataReuniao,
+            membroId: registro.membroId, nome: membros[0].nome,
+            chamada: registro.chamada, observacao: registro.observacao, usuarioId
+          }, transaction
+        });
+      }
+    }
+    return { salvos: entradas.length };
+  });
+}
+
 /** O token e guardado em hash, como os refresh tokens. */
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -171,6 +394,7 @@ export async function gerarToken(
     );
   }
 
+  exigirDiaAtualParaQr(dataReuniao);
   await autorizarRecepcao(usuarioId, unidadeReuniaoId);
 
   const unidades = await sequelize.query<{
@@ -339,6 +563,7 @@ export async function reemitirToken(
   usuarioId: string
 ): Promise<TokenAtivo> {
 
+  exigirDiaAtualParaQr(dataReuniao);
   await autorizarRecepcao(usuarioId, unidadeReuniaoId);
 
   await sequelize.query(

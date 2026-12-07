@@ -1,8 +1,11 @@
 import { Router } from 'express';
+import frequenciaViceRouter from './frequencia-vice.routes.js';
 import {
   buscarToken,
   gerarToken,
   unidadesRecepcao,
+  consultarHistorico,
+  salvarHistorico,
   listarPresencas,
   reemitirToken,
   registrarPresenca,
@@ -31,7 +34,13 @@ router.post('/token/:token/presenca', registrarPresenca);
    A tela que exibe o QR roda no computador, com login.
    ============================================================ */
 
+router.use('/vice-presidente', authMiddleware, frequenciaViceRouter);
+
 router.get('/unidades-recepcao', authMiddleware, unidadesRecepcao);
+
+// Lancamentos retroativos: somente usuarios autenticados e autorizados a unidade.
+router.get('/historico', authMiddleware, consultarHistorico);
+router.post('/historico', authMiddleware, salvarHistorico);
 router.post('/token', authMiddleware, gerarToken);
 
 router.get('/token-do-dia', authMiddleware, tokenDoDia);
