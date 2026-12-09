@@ -15,6 +15,13 @@ function parametro(valor: unknown): string {
 export async function unidades(req: AuthenticatedRequest,res:Response,next:NextFunction):Promise<void> {
   try { res.json(await servico.listarUnidades(usuario(req))); } catch(e) { next(e); }
 }
+/** Historico anual das chamadas acessiveis ao usuario autenticado. */
+export async function historico(req: AuthenticatedRequest,res:Response,next:NextFunction):Promise<void> {
+  try {
+    res.json(await servico.listarChamadasAno(usuario(req), parametro(req.query.ano)));
+  } catch(e) { next(e); }
+}
+
 export async function chamada(req: AuthenticatedRequest,res:Response,next:NextFunction):Promise<void> {
   try {
     res.json(await servico.consultarChamada(usuario(req),

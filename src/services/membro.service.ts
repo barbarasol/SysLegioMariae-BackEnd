@@ -35,6 +35,11 @@ export type CatalogosMembro = {
     cidade: string | null;
     estadoRegiao: string | null;
   }>;
+  /** Unidades consultáveis para aniversários, sem conceder direitos de cadastro. */
+  unidadesFiltro: Array<{
+    id: string; nome: string; tipo: string;
+    cidade: string | null; estadoRegiao: string | null;
+  }>;
 };
 
 /**
@@ -45,7 +50,7 @@ export async function catalogos(usuarioId: string): Promise<CatalogosMembro> {
   const { platformOwner, somenteMeuCadastro, unidadesPermitidas } = await obterEscopoMembros(usuarioId);
   if (somenteMeuCadastro) {
     // Usuário MEMBRO não recebe catálogos de edição de vínculos/cargos.
-    return { platformOwner: false, somenteMeuCadastro: true, categorias: [], cargos: [], unidades: [] };
+    return { platformOwner: false, somenteMeuCadastro: true, categorias: [], cargos: [], unidades: [], unidadesFiltro: [] };
   }
   const unidadesConsulta = unidadesPermitidas.length ? unidadesPermitidas : ['0'];
 
@@ -115,13 +120,30 @@ export async function catalogos(usuarioId: string): Promise<CatalogosMembro> {
     }
   );
 
-  return {
-    platformOwner,
-    somenteMeuCadastro: false,
-    categorias,
-    cargos,
-    unidades
-  };
+  // O filtro de consulta pode apresentar Conselhos; o cadastro permanece restrito a Praesidia.
+  const unidadesFiltro = await sequelize.query<CatalogosMembro['unidades'][number]>(`
+    SELECT ul.id::text, ul.nome, tu.codigo AS tipo,
+           municipio.nome AS cidade, uf.sigla AS "estadoRegiao"
+    FROM legio.unidade_legionaria ul
+    JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id
+    LEFT JOIN legio.municipio municipio ON municipio.id=ul.municipio_id
+    LEFT JOIN legio.uf uf ON uf.id=municipio.id_uf
+    WHERE ul.ativo=TRUE AND (
+      :platformOwner = TRUE
+      OR ul.id::text IN (:unidadesConsulta)
+      OR EXISTS (
+        SELECT 1 FROM legio.usuario_unidade_perfil uup
+        JOIN legio.perfil_acesso pa ON pa.id=uup.perfil_id
+        WHERE uup.usuario_id=CAST(:usuarioId AS bigint)
+          AND uup.unidade_id=ul.id AND uup.ativo=TRUE
+          AND uup.revogado_em IS NULL AND pa.ativo=TRUE
+          AND pa.codigo IN ('ADMIN_UNIDADE','OPERADOR') AND pa.escopo='UNIDADE'
+      )
+    )
+    ORDER BY tu.codigo,ul.nome
+  `,{replacements:{platformOwner,unidadesConsulta,usuarioId},type:QueryTypes.SELECT});
+
+  return { platformOwner, somenteMeuCadastro: false, categorias, cargos, unidades, unidadesFiltro };
 }
 
 export type MembroListado = {
@@ -154,6 +176,10 @@ export type ResumoMembros = {
   ativos: number;
   inativos: number;
   falecidos: number;
+  /** Membros distintos, ativos e com cargo oficial vigente. */
+  oficiaisAtivos: number;
+  /** Membros ativos de categoria AUXILIAR_PERMANENTE ou AUXILIAR_PROVISORIO. */
+  auxiliares: number;
 };
 
 export type FiltrosMembros = {
@@ -191,7 +217,7 @@ export async function listar(
   if (unidadeId && somenteMeuCadastro) {
     throw new HttpError(403, 'O perfil MEMBRO não pode consultar unidades de terceiros.');
   }
-  if (unidadeId) {
+  if (unidadeId && !platformOwner) {
     garantirPraesidiumPermitido(unidadeId, unidadesPermitidas);
   }
 
@@ -223,38 +249,50 @@ export async function listar(
         m.catequista,
         m.coroinha,
         (
-          SELECT count(*)
-          FROM legio.membro_unidade mu2
-          WHERE mu2.membro_id = m.id
-            AND mu2.ativo = TRUE
-            AND (
-              :platformOwner = TRUE
-              OR :somenteMeuCadastro = TRUE
-              OR mu2.unidade_id::text IN (:unidadesConsulta)
-            )
-            AND (
-              CAST(:unidadeId AS bigint) IS NULL
-              OR mu2.unidade_id = CAST(:unidadeId AS bigint)
-            )
+          SELECT count(*) FROM (
+            SELECT mu2.unidade_id FROM legio.membro_unidade mu2
+            WHERE mu2.membro_id=m.id AND mu2.ativo=TRUE
+            UNION
+            SELECT mcu2.unidade_id FROM legio.membro_cargo_unidade mcu2
+            WHERE mcu2.membro_id=m.id AND mcu2.ativo=TRUE
+              AND mcu2.data_inicio<=CURRENT_DATE
+              AND (mcu2.data_fim IS NULL OR mcu2.data_fim>=CURRENT_DATE)
+          ) unidades_membro
+          WHERE (:platformOwner = TRUE OR :somenteMeuCadastro = TRUE
+            OR unidades_membro.unidade_id::text IN (:unidadesConsulta))
+            AND (CAST(:unidadeId AS bigint) IS NULL
+              OR unidades_membro.unidade_id=CAST(:unidadeId AS bigint))
         )::int AS "totalUnidades"
       FROM legio.membro m
       JOIN legio.pessoa p
         ON p.id = m.pessoa_id
+      -- Um oficial aprovado pode possuir membro_cargo_unidade sem membro_unidade.
+      -- Considera ambos, mantendo prioridade ao vínculo principal de Praesidium.
       LEFT JOIN LATERAL (
-        SELECT mu.unidade_id, mu.categoria_membro_id
-        FROM legio.membro_unidade mu
-        WHERE mu.membro_id = m.id
-          AND mu.ativo = TRUE
-          AND (
-            :platformOwner = TRUE
-            OR :somenteMeuCadastro = TRUE
-            OR mu.unidade_id::text IN (:unidadesConsulta)
-          )
-          AND (
-            CAST(:unidadeId AS bigint) IS NULL
-            OR mu.unidade_id = CAST(:unidadeId AS bigint)
-          )
-        ORDER BY mu.principal DESC, mu.data_inicio DESC NULLS LAST, mu.id DESC
+        SELECT vinc.unidade_id, vinc.categoria_membro_id
+        FROM (
+          SELECT mu.unidade_id, mu.categoria_membro_id,
+                 CASE WHEN mu.principal THEN 0 ELSE 1 END AS prioridade,
+                 mu.data_inicio, mu.id
+          FROM legio.membro_unidade mu
+          WHERE mu.membro_id=m.id AND mu.ativo=TRUE
+            AND (:platformOwner = TRUE OR :somenteMeuCadastro = TRUE
+              OR mu.unidade_id::text IN (:unidadesConsulta))
+            AND (CAST(:unidadeId AS bigint) IS NULL
+              OR mu.unidade_id=CAST(:unidadeId AS bigint))
+          UNION ALL
+          SELECT mcu.unidade_id, NULL::smallint AS categoria_membro_id,
+                 2 AS prioridade, mcu.data_inicio, mcu.id
+          FROM legio.membro_cargo_unidade mcu
+          WHERE mcu.membro_id=m.id AND mcu.ativo=TRUE
+            AND mcu.data_inicio<=CURRENT_DATE
+            AND (mcu.data_fim IS NULL OR mcu.data_fim>=CURRENT_DATE)
+            AND (:platformOwner = TRUE OR :somenteMeuCadastro = TRUE
+              OR mcu.unidade_id::text IN (:unidadesConsulta))
+            AND (CAST(:unidadeId AS bigint) IS NULL
+              OR mcu.unidade_id=CAST(:unidadeId AS bigint))
+        ) vinc
+        ORDER BY vinc.prioridade, vinc.data_inicio DESC NULLS LAST, vinc.id DESC
         LIMIT 1
       ) vinculo ON TRUE
       LEFT JOIN legio.unidade_legionaria ul
@@ -262,7 +300,6 @@ export async function listar(
        AND ul.ativo = TRUE
       LEFT JOIN legio.tipo_unidade tu
         ON tu.id = ul.tipo_unidade_id
-       AND tu.codigo = 'PRAESIDIUM'
       LEFT JOIN legio.categoria_membro cat
         ON cat.id = vinculo.categoria_membro_id
       LEFT JOIN LATERAL (
@@ -279,7 +316,7 @@ export async function listar(
       WHERE (
         :platformOwner = TRUE
         OR (:somenteMeuCadastro = TRUE AND m.pessoa_id = CAST(:pessoaId AS bigint))
-        OR (:somenteMeuCadastro = FALSE AND tu.codigo = 'PRAESIDIUM')
+        OR (:somenteMeuCadastro = FALSE AND vinculo.unidade_id::text IN (:unidadesConsulta))
       )
       AND (
         CAST(:unidadeId AS bigint) IS NULL
@@ -343,16 +380,84 @@ export async function resumo(usuarioId: string): Promise<ResumoMembros> {
   );
 
   const resultado: ResumoMembros = {
-    total: 0, ativos: 0, inativos: 0, falecidos: 0
+    total: 0, ativos: 0, inativos: 0, falecidos: 0,
+    oficiaisAtivos: 0, auxiliares: 0
   };
 
   for (const linha of linhas) {
     const quantidade = Number(linha.total);
     resultado.total += quantidade;
-    if (linha.status === 'ATIVO') resultado.ativos = quantidade;
     if (linha.status === 'INATIVO') resultado.inativos = quantidade;
     if (linha.status === 'FALECIDO') resultado.falecidos = quantidade;
   }
+
+  // Indicadores complementares: conta cada membro uma única vez, mesmo
+  // quando há mais de um cargo, mandato ou vínculo com unidade.
+  // Mantém o mesmo escopo de autorização usado no resumo principal.
+  const indicadores = await sequelize.query<{
+    oficiaisAtivos: number;
+    auxiliares: number;
+  }>(
+    `
+      SELECT
+        (
+          SELECT COUNT(DISTINCT mcu.membro_id)::integer
+          FROM legio.membro_cargo_unidade mcu
+          JOIN legio.membro m ON m.id = mcu.membro_id
+          JOIN legio.cargo_legionario cl ON cl.id = mcu.cargo_id
+          JOIN legio.unidade_legionaria ul ON ul.id = mcu.unidade_id
+          WHERE m.status = 'ATIVO'
+            AND mcu.ativo = TRUE
+            AND cl.ativo = TRUE
+            AND cl.eh_oficial = TRUE
+            AND ul.ativo = TRUE
+            AND mcu.data_inicio <= CURRENT_DATE
+            AND (mcu.data_fim IS NULL OR mcu.data_fim >= CURRENT_DATE)
+            AND (
+              :platformOwner = TRUE
+              OR (:somenteMeuCadastro = TRUE
+                  AND m.pessoa_id = CAST(:pessoaId AS bigint))
+              OR (:somenteMeuCadastro = FALSE
+                  AND mcu.unidade_id::text IN (:unidadesConsulta))
+            )
+        ) AS "oficiaisAtivos",
+        (
+          SELECT COUNT(DISTINCT mu.membro_id)::integer
+          FROM legio.membro_unidade mu
+          JOIN legio.membro m ON m.id = mu.membro_id
+          JOIN legio.categoria_membro cat ON cat.id = mu.categoria_membro_id
+          JOIN legio.unidade_legionaria ul ON ul.id = mu.unidade_id
+          WHERE m.status = 'ATIVO'
+            AND mu.ativo = TRUE
+            AND cat.ativo = TRUE
+            AND ul.ativo = TRUE
+            AND cat.codigo IN ('AUXILIAR_PERMANENTE', 'AUXILIAR_PROVISORIO')
+            AND (mu.data_inicio IS NULL OR mu.data_inicio <= CURRENT_DATE)
+            AND (mu.data_fim IS NULL OR mu.data_fim >= CURRENT_DATE)
+            AND (
+              :platformOwner = TRUE
+              OR (:somenteMeuCadastro = TRUE
+                  AND m.pessoa_id = CAST(:pessoaId AS bigint))
+              OR (:somenteMeuCadastro = FALSE
+                  AND mu.unidade_id::text IN (:unidadesConsulta))
+            )
+        ) AS auxiliares
+    `,
+    {
+      replacements: { platformOwner, somenteMeuCadastro, pessoaId, unidadesConsulta },
+      type: QueryTypes.SELECT
+    }
+  );
+
+  resultado.oficiaisAtivos = Number(indicadores[0]?.oficiaisAtivos ?? 0);
+  resultado.auxiliares = Number(indicadores[0]?.auxiliares ?? 0);
+  // Regra solicitada para o indicador "Ativos" na página Membros:
+  // permanentes + provisórios, considerando somente membros com status ATIVO,
+  // vínculo válido e acesso autorizado. O DISTINCT evita duplicidade.
+  // No catálogo atual, esses são os códigos AUXILIAR_PERMANENTE e
+  // AUXILIAR_PROVISORIO. Por definição, o indicador Ativos coincide
+  // com o indicador Auxiliares enquanto ambos usarem estas categorias.
+  resultado.ativos = resultado.auxiliares;
   return resultado;
 }
 
@@ -1289,4 +1394,124 @@ export async function validarMembroPendente(
     return { membroId: membroId!, unidadeId: solicitacao.unidadeId,
       categoriaCodigo: categoria.codigo, status: 'ATIVO' as const };
   });
+}
+
+
+/** Consulta nominal restrita à unidade selecionada e seus descendentes diretos/indiretos. */
+export type AniversarianteMembro = {
+  membroId: string;
+  nome: string;
+  nomePreferido: string | null;
+  celular: string | null;
+  telefone: string | null;
+  email: string | null;
+  unidadeId: string;
+  unidadeNome: string;
+  unidadeTipo: string;
+  cargoNome: string | null;
+  nascimentoDia: number;
+  nascimentoMes: number;
+  idade: number;
+};
+
+export async function listarAniversariantes(
+  usuarioId: string,
+  filtros: { unidadeId: unknown; mes: unknown; dia?: unknown; diaInicio?: unknown; diaFim?: unknown }
+): Promise<AniversarianteMembro[]> {
+  if (!/^[1-9]\d*$/.test(String(usuarioId))) throw new HttpError(401, 'Sessão não autenticada.');
+  const unidadeId = String(filtros.unidadeId ?? '').trim();
+  const mes = Number(filtros.mes);
+  const diaInformado = filtros.dia !== null && filtros.dia !== undefined && filtros.dia !== '';
+  const inicioInformado = filtros.diaInicio !== null && filtros.diaInicio !== undefined && filtros.diaInicio !== '';
+  const fimInformado = filtros.diaFim !== null && filtros.diaFim !== undefined && filtros.diaFim !== '';
+  if (!/^[1-9]\d*$/.test(unidadeId)) throw new HttpError(400, 'Selecione uma unidade.');
+  if (!Number.isInteger(mes) || mes < 1 || mes > 12) throw new HttpError(400, 'Mês inválido.');
+
+  // Ano bissexto de referência permite aniversários de 29/02.
+  const limiteDia = new Date(2024, mes, 0).getDate();
+  let diaInicio = 1;
+  let diaFim = limiteDia;
+  if (diaInformado && (inicioInformado || fimInformado)) {
+    throw new HttpError(400, 'Utilize um dia específico OU um período, não os dois.');
+  }
+  if (diaInformado) {
+    diaInicio = diaFim = Number(filtros.dia);
+  } else if (inicioInformado || fimInformado) {
+    if (!inicioInformado || !fimInformado) {
+      throw new HttpError(400, 'Informe os dois dias do período.');
+    }
+    diaInicio = Number(filtros.diaInicio);
+    diaFim = Number(filtros.diaFim);
+  }
+  if (!Number.isInteger(diaInicio) || !Number.isInteger(diaFim) ||
+      diaInicio < 1 || diaFim > limiteDia || diaInicio > diaFim) {
+    throw new HttpError(400, 'Período inválido. Informe dias do mesmo mês em ordem crescente.');
+  }
+  // O escopo é conferido na API mesmo que a interface altere a seleção.
+  const acesso=await sequelize.query<{autorizado:boolean}>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.usuario u
+      JOIN legio.unidade_legionaria ul ON ul.id=CAST(:unidadeId AS bigint) AND ul.ativo=TRUE
+      WHERE u.id=CAST(:usuarioId AS bigint) AND u.status='ATIVO' AND (
+        EXISTS (SELECT 1 FROM legio.usuario_perfil_global g
+          JOIN legio.perfil_acesso p ON p.id=g.perfil_id
+          WHERE g.usuario_id=u.id AND p.codigo='PLATFORM_OWNER'
+            AND p.ativo=TRUE AND p.escopo='GLOBAL')
+        OR EXISTS (SELECT 1 FROM legio.usuario_unidade_perfil up
+          JOIN legio.perfil_acesso p ON p.id=up.perfil_id
+          WHERE up.usuario_id=u.id AND up.unidade_id=ul.id
+            AND up.ativo=TRUE AND up.revogado_em IS NULL AND p.ativo=TRUE
+            AND p.codigo IN ('ADMIN_UNIDADE','OPERADOR') AND p.escopo='UNIDADE')
+      )
+    ) AS autorizado
+  `,{replacements:{usuarioId,unidadeId},type:QueryTypes.SELECT});
+  if (!acesso[0]?.autorizado) throw new HttpError(403,'Sem autorização para consultar os aniversariantes desta unidade.');
+
+  // Inclui oficiais criados pelo módulo Oficiais (sem membro_unidade), sem duplicar membros.
+  return sequelize.query<AniversarianteMembro>(`
+    WITH RECURSIVE arvore AS (
+      SELECT ul.id,ARRAY[ul.id] AS caminho FROM legio.unidade_legionaria ul
+      WHERE ul.id=CAST(:unidadeId AS bigint) AND ul.ativo=TRUE
+      UNION ALL
+      SELECT filha.id,pai.caminho||filha.id FROM legio.unidade_legionaria filha
+      JOIN arvore pai ON filha.unidade_superior_id=pai.id
+      WHERE filha.ativo=TRUE AND NOT (filha.id=ANY(pai.caminho))
+    ), vinculos AS (
+      SELECT mu.membro_id,mu.unidade_id,CASE WHEN mu.principal THEN 0 ELSE 1 END AS prioridade
+      FROM legio.membro_unidade mu JOIN arvore a ON a.id=mu.unidade_id
+      WHERE mu.ativo=TRUE AND (mu.data_inicio IS NULL OR mu.data_inicio<=CURRENT_DATE)
+        AND (mu.data_fim IS NULL OR mu.data_fim>=CURRENT_DATE)
+      UNION ALL
+      SELECT mcu.membro_id,mcu.unidade_id,2 AS prioridade
+      FROM legio.membro_cargo_unidade mcu JOIN arvore a ON a.id=mcu.unidade_id
+      WHERE mcu.ativo=TRUE AND mcu.data_inicio<=CURRENT_DATE
+        AND (mcu.data_fim IS NULL OR mcu.data_fim>=CURRENT_DATE)
+    ), unicos AS (
+      SELECT DISTINCT ON (m.id)
+        m.id::text AS "membroId", p.nome,p.nome_preferido AS "nomePreferido",p.celular,p.telefone,p.email,
+        ul.id::text AS "unidadeId",ul.nome AS "unidadeNome",tu.codigo AS "unidadeTipo",
+        cargo.nome AS "cargoNome",
+        EXTRACT(DAY FROM p.data_nascimento)::int AS "nascimentoDia",
+        EXTRACT(MONTH FROM p.data_nascimento)::int AS "nascimentoMes",
+        EXTRACT(YEAR FROM age(CURRENT_DATE,p.data_nascimento))::int AS idade
+      FROM vinculos v JOIN legio.membro m ON m.id=v.membro_id
+      JOIN legio.pessoa p ON p.id=m.pessoa_id
+      JOIN legio.unidade_legionaria ul ON ul.id=v.unidade_id
+      JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id
+      LEFT JOIN LATERAL (
+        SELECT cl.nome FROM legio.membro_cargo_unidade mc
+        JOIN legio.cargo_legionario cl ON cl.id=mc.cargo_id
+        WHERE mc.membro_id=m.id AND mc.unidade_id=v.unidade_id
+          AND mc.ativo=TRUE AND mc.data_inicio<=CURRENT_DATE
+          AND (mc.data_fim IS NULL OR mc.data_fim>=CURRENT_DATE)
+        ORDER BY mc.data_inicio DESC,mc.id DESC LIMIT 1
+      ) cargo ON TRUE
+      WHERE m.status='ATIVO' AND p.data_nascimento IS NOT NULL
+        AND EXTRACT(MONTH FROM p.data_nascimento) = CAST(:mes AS integer)
+        AND EXTRACT(DAY FROM p.data_nascimento) BETWEEN CAST(:diaInicio AS integer) AND CAST(:diaFim AS integer)
+      ORDER BY m.id,CASE WHEN v.unidade_id=CAST(:unidadeId AS bigint) THEN 0 ELSE 1 END,
+        v.prioridade,cargo.nome NULLS LAST,ul.nome
+    )
+    SELECT * FROM unicos ORDER BY "nascimentoDia",nome,"membroId"
+  `,{replacements:{unidadeId,mes,diaInicio,diaFim},type:QueryTypes.SELECT});
 }

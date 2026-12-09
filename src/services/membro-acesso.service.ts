@@ -8,7 +8,9 @@ import { HttpError } from '../utils/http-error.js';
  * - OPERADOR / ADMIN_UNIDADE: somente os Praesidia com vínculo DIRETO,
  *   ativo e não revogado em legio.usuario_unidade_perfil.
  * - MEMBRO: apenas seu próprio cadastro, localizado por usuario.pessoa_id.
- * - Nenhuma herança de acesso por Curia, Comitium, Regia ou Senatus.
+ * - Cadastro/edição: nenhuma herança de direitos por Curia, Comitium, Regia ou Senatus.
+ * - Consulta de aniversariantes: responsáveis diretos por Conselhos podem ler subordinadas,
+ *   mediante validação própria na rota /membros/aniversariantes.
  *
  * A consulta ao banco é executada por requisição, inclusive no POST;
  * revogar o acesso impede novas operações sem depender do estado Angular.
@@ -17,6 +19,7 @@ export type EscopoMembros = {
   platformOwner: boolean;
   somenteMeuCadastro: boolean;
   possuiPerfilMembro: boolean;
+  possuiConselhoConsulta: boolean;
   pessoaId: string | null;
   unidadesPermitidas: string[];
 };
@@ -105,10 +108,26 @@ export async function obterEscopoMembros(
     }
   );
 
+  // Responsáveis DIRETOS por Conselhos superiores podem consultar aniversariantes
+  // de suas filiadas, mas não podem cadastrar/editar membros nos Praesidia por herança.
+  const conselhoConsulta = await sequelize.query<{autorizado:boolean}>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.usuario_unidade_perfil uup
+      JOIN legio.perfil_acesso pa ON pa.id=uup.perfil_id
+      JOIN legio.unidade_legionaria ul ON ul.id=uup.unidade_id AND ul.ativo=TRUE
+      JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id
+      WHERE uup.usuario_id=CAST(:usuarioId AS bigint)
+        AND uup.ativo=TRUE AND uup.revogado_em IS NULL AND pa.ativo=TRUE
+        AND pa.codigo IN ('ADMIN_UNIDADE','OPERADOR') AND pa.escopo='UNIDADE'
+        AND tu.codigo<>'PRAESIDIUM'
+    ) AS autorizado
+  `,{replacements:{usuarioId},type:QueryTypes.SELECT,transaction});
+  const possuiConselhoConsulta=conselhoConsulta[0]?.autorizado===true;
+
   // Um perfil MEMBRO dá acesso exclusivamente à própria pessoa,
   // mesmo que ela ainda não tenha vínculo legio.membro_unidade.
-  const somenteMeuCadastro = !platformOwner && unidades.length === 0 && possuiPerfilMembro;
-  if (!platformOwner && unidades.length === 0 && !somenteMeuCadastro) {
+  const somenteMeuCadastro = !platformOwner && unidades.length === 0 && !possuiConselhoConsulta && possuiPerfilMembro;
+  if (!platformOwner && unidades.length === 0 && !somenteMeuCadastro && !possuiConselhoConsulta) {
     throw new HttpError(
       403,
       'Acesso ao módulo Membros não autorizado. É necessário ter perfil OPERADOR ou ADMIN_UNIDADE diretamente em um Praesidium.'
@@ -119,6 +138,7 @@ export async function obterEscopoMembros(
     platformOwner,
     somenteMeuCadastro,
     possuiPerfilMembro,
+    possuiConselhoConsulta,
     pessoaId,
     unidadesPermitidas: unidades.map((unidade) => unidade.id)
   };

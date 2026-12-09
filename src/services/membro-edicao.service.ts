@@ -1,7 +1,7 @@
 import { QueryTypes, type Transaction } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import { HttpError } from '../utils/http-error.js';
-import { obterUnidadesPermitidasMembros, garantirPraesidiumPermitido } from './membro-acesso.service.js';
+import { obterUnidadesPermitidasMembros, garantirPraesidiumPermitido, obterEscopoMembros } from './membro-acesso.service.js';
 
 // Edição administrativa: vínculo selecionado somente entre Praesidia autorizados.
 // MEMBRO mantém exclusivamente a rota /me do módulo existente.
@@ -15,6 +15,8 @@ type Linha = {
   status: string; observacao: string | null; unidadeId: string;
   categoriaCodigo: string; cargoCodigo: string | null; numeroMandato: number | null;
   principal: boolean; dataInicio: string | null;
+  /** Oficial sem vínculo membro_unidade: apenas dados pessoais editáveis. */
+  somenteDadosPessoais?: boolean;
 };
 
 function idValido(valor: unknown, campo: string): string {
@@ -68,10 +70,96 @@ async function detalheAutorizado(
   return linhas[0];
 }
 
+/** Oficiais de Conselho podem não possuir vínculo membro_unidade. Não inventar vínculo. */
+async function detalhePessoalOficial(membroId: string, transaction?: Transaction): Promise<Linha> {
+  const rows=await sequelize.query<Linha>(`
+    SELECT m.id::text,p.id::text AS "pessoaId",''::text AS "vinculoId",
+      p.nome,p.nome_preferido AS "nomePreferido",p.cpf,p.rg,
+      to_char(p.data_nascimento,'YYYY-MM-DD') AS "dataNascimento",
+      p.email,p.celular,p.telefone,
+      to_char(m.dt_recrutamento,'YYYY-MM-DD') AS "dtRecrutamento",
+      to_char(m.dt_ingresso,'YYYY-MM-DD') AS "dtIngresso",
+      to_char(m.dt_compromisso,'YYYY-MM-DD') AS "dtCompromisso",
+      m.formacao_escolar AS "formacaoEscolar",COALESCE(m.aposentado,FALSE) AS aposentado,
+      COALESCE(m.pretoriano,FALSE) AS pretoriano,COALESCE(m.adjutor,FALSE) AS adjutor,
+      COALESCE(m.mesc,FALSE) AS mesc,COALESCE(m.catequista,FALSE) AS catequista,
+      COALESCE(m.coroinha,FALSE) AS coroinha,m.status,m.observacao,
+      COALESCE(oficial.unidade_id::text,'') AS "unidadeId",
+      ''::text AS "categoriaCodigo",oficial.codigo AS "cargoCodigo",
+      oficial.numero_mandato AS "numeroMandato",FALSE AS principal,
+      oficial.data_inicio::text AS "dataInicio",TRUE AS "somenteDadosPessoais"
+    FROM legio.membro m JOIN legio.pessoa p ON p.id=m.pessoa_id
+    LEFT JOIN LATERAL (
+      SELECT mc.unidade_id,cl.codigo,mc.numero_mandato,mc.data_inicio
+      FROM legio.membro_cargo_unidade mc
+      JOIN legio.cargo_legionario cl ON cl.id=mc.cargo_id
+      WHERE mc.membro_id=m.id AND mc.ativo=TRUE
+        AND mc.data_inicio<=CURRENT_DATE
+        AND (mc.data_fim IS NULL OR mc.data_fim>=CURRENT_DATE)
+      ORDER BY mc.data_inicio DESC,mc.id DESC LIMIT 1
+    ) oficial ON TRUE
+    WHERE m.id=CAST(:membroId AS bigint) LIMIT 1
+  `,{replacements:{membroId},type:QueryTypes.SELECT,transaction});
+  if(!rows[0])throw new HttpError(404,'Membro não encontrado.');
+  return rows[0];
+}
+
 export async function obterParaEdicao(usuarioId: string, membroIdValor: unknown, unidadeIdValor?: unknown): Promise<Linha> {
-  const membroId = idValido(membroIdValor, 'Membro');
-  const unidadeId = unidadeIdValor == null || unidadeIdValor === '' ? null : idValido(unidadeIdValor, 'Praesidium');
-  return detalheAutorizado(usuarioId, membroId, unidadeId);
+  const membroId = idValido(membroIdValor,'Membro');
+  const unidadeId = unidadeIdValor == null || unidadeIdValor === '' ? null : idValido(unidadeIdValor,'Unidade');
+  const escopo=await obterEscopoMembros(usuarioId);
+  if(escopo.platformOwner) {
+    // Na ausência de vínculo Praesidium autorizado, editar apenas dados pessoais.
+    // Um cargo oficial em Conselho não se transforma artificialmente em membro_unidade.
+    const registro=await sequelize.query<{id:string}>(`
+      SELECT mu.id::text FROM legio.membro_unidade mu
+      JOIN legio.unidade_legionaria ul ON ul.id=mu.unidade_id AND ul.ativo=TRUE
+      JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id AND tu.codigo='PRAESIDIUM'
+      WHERE mu.membro_id=CAST(:membroId AS bigint) AND mu.ativo=TRUE
+        AND (CAST(:unidadeId AS bigint) IS NULL OR mu.unidade_id=CAST(:unidadeId AS bigint))
+      LIMIT 1
+    `,{replacements:{membroId,unidadeId},type:QueryTypes.SELECT});
+    if(!registro.length) return detalhePessoalOficial(membroId);
+  }
+  return detalheAutorizado(usuarioId,membroId,unidadeId);
+}
+
+/** Protege o histórico de cargos e vínculos de oficiais criados fora do Praesidium. */
+async function atualizarSomenteDadosPessoais(usuarioId:string,membroId:string,b:Record<string,unknown>):Promise<Linha> {
+  const escopo=await obterEscopoMembros(usuarioId);
+  if(!escopo.platformOwner)throw new HttpError(403,'Somente PLATFORM_OWNER pode editar este cadastro sem vínculo Praesidium.');
+  const nome=texto(b.nome,'Nome',180);
+  if(!nome)throw new HttpError(400,'Informe o nome completo.');
+  const nomePreferido=texto(b.nomePreferido,'Nome preferido',180);
+  const cpf=texto(b.cpf,'CPF',30);
+  const rg=texto(b.rg,'RG',30);
+  const dataNascimento=data(b.dataNascimento,'Data de nascimento');
+  const email=texto(b.email,'E-mail',254)?.toLowerCase()??null;
+  if(email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw new HttpError(400,'E-mail inválido.');
+  const celular=texto(b.celular,'Celular',30);
+  const telefone=texto(b.telefone,'Telefone',30);
+  return sequelize.transaction(async transaction=>{
+    const registro=await detalhePessoalOficial(membroId,transaction);
+    const existente=cpf ? await sequelize.query<{id:string}>(`
+      SELECT id::text FROM legio.pessoa
+      WHERE regexp_replace(COALESCE(cpf,''),'[^0-9]','','g')=regexp_replace(:cpf,'[^0-9]','','g')
+        AND id<>CAST(:pessoaId AS bigint) LIMIT 1
+    `,{replacements:{cpf,pessoaId:registro.pessoaId},type:QueryTypes.SELECT,transaction}):[];
+    if(existente.length)throw new HttpError(409,'CPF já utilizado por outra pessoa.');
+    await sequelize.query(`UPDATE legio.pessoa SET nome=:nome,nome_preferido=:nomePreferido,
+      cpf=:cpf,rg=:rg,data_nascimento=CAST(:dataNascimento AS date),
+      email=:email,celular=:celular,telefone=:telefone
+      WHERE id=CAST(:pessoaId AS bigint)`,{replacements:{nome,nomePreferido,cpf,rg,dataNascimento,email,celular,telefone,pessoaId:registro.pessoaId},transaction});
+    await sequelize.query(`INSERT INTO legio.auditoria_evento
+      (usuario_id,unidade_id,acao,entidade,entidade_id,dados_antes,dados_depois)
+      VALUES (CAST(:usuarioId AS bigint),CAST(:unidadeId AS bigint),'MEMBRO_DADOS_PESSOAIS_ATUALIZADOS',
+      'legio.membro',:membroId,CAST(:antes AS jsonb),CAST(:depois AS jsonb))`,{
+      replacements:{usuarioId,unidadeId:registro.unidadeId||null,membroId,
+        antes:JSON.stringify({nome:registro.nome,email:registro.email,celular:registro.celular}),
+        depois:JSON.stringify({nome,email,celular})},transaction
+    });
+    return detalhePessoalOficial(membroId,transaction);
+  });
 }
 
 function texto(valor: unknown, nome: string, limite: number): string | null {
@@ -105,6 +193,7 @@ export async function atualizarCadastro(usuarioId: string, membroIdValor: unknow
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'Informe os dados do membro.');
   const b = body as Record<string, unknown>;
   if (Object.keys(b).some(k => !CAMPOS.has(k))) throw new HttpError(400, 'Campos não permitidos na edição.');
+  if (b.vinculoId === '') return atualizarSomenteDadosPessoais(usuarioId,membroId,b);
   const vinculoId = idValido(b.vinculoId, 'Vínculo');
   const unidadeId = idValido(b.unidadeId, 'Praesidium');
   const nome = texto(b.nome, 'Nome', 180);

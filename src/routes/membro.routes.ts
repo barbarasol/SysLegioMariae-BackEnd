@@ -1,9 +1,11 @@
 import { Router } from 'express';
+import { listar as listarMensagensAniversario, salvar as salvarMensagemAniversario } from '../controllers/mensagem-aniversario.controller.js';
 import {
   catalogos,
   criar,
   listar,
   resumo,
+  aniversariantes,
   meuCadastro,
   atualizarMeuCadastro,
   listarPendentes,
@@ -22,6 +24,12 @@ router.use(authMiddleware);
 router.get('/', listar);
 
 router.get('/resumo', resumo);
+
+router.get('/aniversariantes', aniversariantes);
+
+// Mensagem por unidade, compartilhada pelos modulos Membros e Oficiais.
+router.get('/mensagens-aniversario', listarMensagensAniversario);
+router.put('/mensagens-aniversario/:unidadeId', salvarMensagemAniversario);
 
 router.get('/catalogos', catalogos);
 

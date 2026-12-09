@@ -102,6 +102,12 @@ type IgrejaRow = {
   telefone2?: string | null;
   email?: string | null;
   site?: string | null;
+  distancia_conselho?: string | number | null;
+  horas_distancia_conselho?: string | null;
+  // Valor opcional de uma unidade ativa, selecionada para a consulta.
+  distancia_unidade_conselho?: string | number | null;
+  horas_distancia_unidade_conselho?: string | null;
+  unidade_referencia_nome?: string | null;
   total_conselhos?: number;
   total_praesidia?: number;
 };
@@ -208,6 +214,8 @@ export type CriarIgrejaInput = {
   site?: string | null;
   usuarioId: string;
   cadastrarVinculoCepRa?: boolean;
+  distanciaConselho?: number | string | null;
+  horasDistanciaConselho?: string | null;
 };
 
 export type CriarUfInput = {
@@ -389,6 +397,12 @@ export type IgrejaOpcao = {
   site: string | null;
   totalConselhos?: number;
   totalPraesidia?: number;
+  distanciaConselho: number | null;
+  horasDistanciaConselho: string | null;
+  // Campos apenas de leitura; não substituem os atributos próprios da igreja.
+  distanciaConselhoConsulta?: number | null;
+  horasDistanciaConselhoConsulta?: string | null;
+  unidadeReferenciaConsulta?: string | null;
 };
 
 export type CodigoPostalOpcao = {
@@ -2106,6 +2120,30 @@ export async function buscarCodigosPostais(
   return [];
 }
 
+/** Distância até o Conselho em quilômetros, com até duas casas decimais. */
+function normalizarDistanciaConselho(valor: unknown): string | null {
+  if (valor === undefined || valor === null || String(valor).trim() === '') return null;
+  const texto = String(valor).trim().replace(',', '.');
+  if (!/^\d{1,7}(?:\.\d{1,2})?$/.test(texto)) {
+    throw new HttpError(400, 'Distância até o Conselho: informe quilômetros não negativos, com até duas casas decimais.');
+  }
+  const numero = Number(texto);
+  if (!Number.isFinite(numero) || numero < 0 || numero > 9999999.99) {
+    throw new HttpError(400, 'Distância até o Conselho fora do limite permitido.');
+  }
+  return numero.toFixed(2);
+}
+
+/** Duração de deslocamento, não um horário do relógio (aceita mais de 24 horas). */
+function normalizarHorasDistanciaConselho(valor: unknown): string | null {
+  if (valor === undefined || valor === null || String(valor).trim() === '') return null;
+  const texto = String(valor).trim();
+  if (!/^\d{1,3}:[0-5]\d$/.test(texto)) {
+    throw new HttpError(400, 'Tempo até o Conselho: informe horas e minutos em HH:MM (ex.: 02:30).');
+  }
+  return texto;
+}
+
 /** Lista igrejas ativas por recorte geográfico, sem exigir município. */
 export async function listarIgrejas(
   municipioIdValor?: unknown,
@@ -2162,7 +2200,11 @@ export async function listarIgrejas(
         i.codigo_postal,
         i.logradouro, i.numero_logradouro, i.complemento,
         i.bairro, i.celular, i.telefone, i.telefone2,
-        i.email, i.site
+        i.email, i.site,
+        i.distancia_conselho, i.horas_distancia_conselho,
+        unidade_ref.distancia_conselho AS distancia_unidade_conselho,
+        unidade_ref.horas_distancia_conselho AS horas_distancia_unidade_conselho,
+        unidade_ref.nome AS unidade_referencia_nome
       FROM legio.igreja i
       JOIN legio.municipio m ON m.id = i.id_municipio
       JOIN legio.uf u ON u.id = m.id_uf
@@ -2181,6 +2223,31 @@ export async function listarIgrejas(
         WHERE ul.ativo IS TRUE
         GROUP BY ul.igreja_id
       ) totais ON totais.igreja_id = i.id
+      -- Uma unidade ativa vinculada à igreja, independentemente do TIPO
+      -- (por exemplo, PRAESIDIUM, CURIA e outras categorias cadastradas).
+      -- Priorizar o registro que informa os DOIS campos; depois, o menor ID.
+      -- Os dados da unidade servem apenas à consulta/impressão: nunca são
+      -- gravados na tabela igreja durante a edição do cadastro.
+      LEFT JOIN LATERAL (
+        SELECT ul.nome, ul.distancia_conselho, ul.horas_distancia_conselho
+        FROM legio.unidade_legionaria ul
+        WHERE ul.igreja_id = i.id
+          AND ul.ativo IS TRUE
+          AND (
+            ul.distancia_conselho IS NOT NULL
+            OR NULLIF(BTRIM(ul.horas_distancia_conselho), '') IS NOT NULL
+          )
+        ORDER BY
+          CASE
+            WHEN ul.distancia_conselho IS NOT NULL
+             AND NULLIF(BTRIM(ul.horas_distancia_conselho), '') IS NOT NULL
+            THEN 0
+            WHEN ul.distancia_conselho IS NOT NULL THEN 1
+            ELSE 2
+          END,
+          ul.id
+        LIMIT 1
+      ) unidade_ref ON TRUE
       WHERE ${filtros.join(' AND ')}
       ORDER BY i.nome, m.nome, i.id
       LIMIT 5000
@@ -2209,7 +2276,18 @@ export async function listarIgrejas(
     complemento: item.complemento ?? null,
     bairro: item.bairro ?? null, celular: item.celular ?? null,
     telefone: item.telefone ?? null, telefone2: item.telefone2 ?? null,
-    email: item.email ?? null, site: item.site ?? null
+    email: item.email ?? null, site: item.site ?? null,
+    // Os dados gravados na igreja continuam exclusivos para sua edição.
+    distanciaConselho: item.distancia_conselho == null ? null : Number(item.distancia_conselho),
+    horasDistanciaConselho: item.horas_distancia_conselho ?? null,
+    // A listagem usa a unidade como referência, com fallback na igreja
+    // apenas quando a informação não estiver cadastrada na unidade.
+    distanciaConselhoConsulta: item.distancia_unidade_conselho != null
+      ? Number(item.distancia_unidade_conselho)
+      : (item.distancia_conselho == null ? null : Number(item.distancia_conselho)),
+    horasDistanciaConselhoConsulta: item.horas_distancia_unidade_conselho?.trim()
+      || item.horas_distancia_conselho?.trim() || null,
+    unidadeReferenciaConsulta: item.unidade_referencia_nome ?? null
   }));
 }
 
@@ -2239,6 +2317,8 @@ export async function criarIgreja(
   const telefone2 = normalizarTextoOpcional(input.telefone2);
   const email = normalizarTextoOpcional(input.email);
   const site = normalizarTextoOpcional(input.site);
+  const distanciaConselho = normalizarDistanciaConselho(input.distanciaConselho);
+  const horasDistanciaConselho = normalizarHorasDistanciaConselho(input.horasDistanciaConselho);
 
   if (!nome) {
     throw new HttpError(400, 'Informe o nome da Igreja/Paróquia/Sede.');
@@ -2303,6 +2383,8 @@ export async function criarIgreja(
           telefone2,
           email,
           site,
+          distancia_conselho,
+          horas_distancia_conselho,
           id_municipio,
           subdivisao_local_id,
           codigo_postal,
@@ -2323,6 +2405,8 @@ export async function criarIgreja(
           :telefone2,
           :email,
           :site,
+          CAST(:distanciaConselho AS numeric(9,2)),
+          :horasDistanciaConselho,
           CAST(:municipioId AS integer),
           CAST(:subdivisaoLocalId AS bigint),
           :codigoPostal,
@@ -2349,7 +2433,9 @@ export async function criarIgreja(
           telefone,
           telefone2,
           email,
-          site
+          site,
+          distancia_conselho,
+          horas_distancia_conselho
       `,
       {
         replacements: {
@@ -2360,6 +2446,8 @@ export async function criarIgreja(
           telefone2,
           email,
           site,
+          distanciaConselho,
+          horasDistanciaConselho,
           municipioId,
           subdivisaoLocalId: endereco.subdivisaoLocalId,
           codigoPostal: endereco.codigoPostal,
@@ -2391,7 +2479,9 @@ export async function criarIgreja(
       telefone: igreja.telefone ?? telefone,
       telefone2: igreja.telefone2 ?? telefone2,
       email: igreja.email ?? email,
-      site: igreja.site ?? site
+      site: igreja.site ?? site,
+      distanciaConselho: igreja.distancia_conselho == null ? null : Number(igreja.distancia_conselho),
+      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null
     };
   });
 }
@@ -2509,7 +2599,9 @@ export async function atualizarIgreja(
     logradouro: maiusculo(endereco.logradouro),
     bairro: maiusculo(endereco.bairro),
     codigoPostal: endereco.codigoPostal,
-    subdivisaoLocalId: endereco.subdivisaoLocalId
+    subdivisaoLocalId: endereco.subdivisaoLocalId,
+    distanciaConselho: normalizarDistanciaConselho(input.distanciaConselho),
+    horasDistanciaConselho: normalizarHorasDistanciaConselho(input.horasDistanciaConselho)
   };
   return sequelize.transaction(async (transaction) => {
     const atuais = await sequelize.query<{
@@ -2564,6 +2656,8 @@ export async function atualizarIgreja(
         nome = :nome, padre = :padre,
         celular = :celular, telefone = :telefone, telefone2 = :telefone2,
         email = :email, site = :site,
+        distancia_conselho = CAST(:distanciaConselho AS numeric(9,2)),
+        horas_distancia_conselho = :horasDistanciaConselho,
         subdivisao_local_id = CAST(:subdivisaoLocalId AS bigint),
         codigo_postal = :codigoPostal, logradouro = :logradouro,
         numero_logradouro = :numeroLogradouro, complemento = :complemento,
@@ -2572,7 +2666,8 @@ export async function atualizarIgreja(
       WHERE id = CAST(:igrejaId AS bigint)
       RETURNING id::text, nome, padre, status, subdivisao_local_id::text,
         codigo_postal, logradouro, numero_logradouro, complemento,
-        bairro, celular, telefone, telefone2, email, site
+        bairro, celular, telefone, telefone2, email, site,
+        distancia_conselho, horas_distancia_conselho
     `, {
       replacements: { igrejaId, municipioId, usuarioId, ...campos },
       type: QueryTypes.SELECT, transaction
@@ -2589,7 +2684,9 @@ export async function atualizarIgreja(
       bairro: igreja.bairro ?? null,
       celular: igreja.celular ?? null, telefone: igreja.telefone ?? null,
       telefone2: igreja.telefone2 ?? null, email: igreja.email ?? null,
-      site: igreja.site ?? null
+      site: igreja.site ?? null,
+      distanciaConselho: igreja.distancia_conselho == null ? null : Number(igreja.distancia_conselho),
+      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null
     };
   });
 }

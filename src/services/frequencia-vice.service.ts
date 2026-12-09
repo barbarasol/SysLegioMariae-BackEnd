@@ -62,6 +62,8 @@ export type ChamadaVice = {
   situacao: 'NOVA'|'RASCUNHO'|'CONCLUIDA'; observacao: string;
   modo: 'CARGOS'|'MEMBROS'; membros: MembroVice[];
   versao: number; atualizadoEm: string|null; responsavel: string|null;
+  /** Nome do vice-presidente ATIVO da unidade na data atual (nao e o usuario que salvou). */
+  vicePresidenteAtivo: string|null;
   concluidaEm: string|null; linhas: LinhaVice[];
 };
 export type RegistroViceInput = {
@@ -151,6 +153,61 @@ async function autorizar(usuarioId: string, unidadeId: string): Promise<void> {
 }
 
 /** Nao herda permissao de unidades superiores: o usuario seleciona apenas a propria unidade autorizada. */
+/** Chamadas JA GRAVADAS no ano, de todas as unidades autorizadas ao usuario.
+ *  Nao cria chamadas novas e nao expoe unidades sem permissao.
+ */
+export type ResumoChamadaVice = {
+  id: string;
+  unidadeId: string;
+  unidadeNome: string;
+  unidadeTipo: string;
+  dataReuniao: string;
+  numeroChamada: number;
+  situacao: 'RASCUNHO' | 'CONCLUIDA';
+  versao: number;
+  atualizadoEm: string;
+  responsavel: string | null;
+};
+
+export async function listarChamadasAno(usuarioId: string, anoValor: unknown): Promise<ResumoChamadaVice[]> {
+  id(usuarioId, 'Usuario');
+  const anoTexto = String(anoValor ?? '').trim();
+  const ano = Number(anoTexto);
+  if (!/^\d{4}$/.test(anoTexto) || !Number.isInteger(ano) || ano < 2000 || ano > 2100) {
+    throw new HttpError(400, 'Ano invalido. Informe um ano com quatro digitos.');
+  }
+  // Reaproveita as regras atuais: PLATFORM_OWNER, vice-presidente vigente
+  // e usuario com permissao direta na unidade. Nunca lista unidades de terceiros.
+  const unidadesAutorizadas = await listarUnidades(usuarioId);
+  if (!unidadesAutorizadas.length) return [];
+  const ids = unidadesAutorizadas.map(unidade => unidade.id);
+  return consulta<ResumoChamadaVice>(`
+    SELECT c.id::text AS id,
+           c.unidade_id::text AS "unidadeId",
+           ul.nome AS "unidadeNome",
+           tu.codigo AS "unidadeTipo",
+           c.data_reuniao::text AS "dataReuniao",
+           c.numero_chamada AS "numeroChamada",
+           c.situacao,
+           c.versao,
+           c.updated_at::text AS "atualizadoEm",
+           p.nome AS responsavel
+      FROM legio.frequencia_vp_chamada c
+      JOIN legio.unidade_legionaria ul ON ul.id = c.unidade_id
+      JOIN legio.tipo_unidade tu ON tu.id = ul.tipo_unidade_id
+      LEFT JOIN legio.usuario usuario ON usuario.id = c.usuario_atualizacao_id
+      LEFT JOIN legio.pessoa p ON p.id = usuario.pessoa_id
+     WHERE c.unidade_id IN (:ids)
+       AND c.data_reuniao >= CAST(:dataInicio AS date)
+       AND c.data_reuniao < CAST(:dataFim AS date)
+     ORDER BY c.data_reuniao DESC, c.numero_chamada DESC, c.id DESC
+  `, {
+    ids,
+    dataInicio: `${ano}-01-01`,
+    dataFim: `${ano + 1}-01-01`
+  });
+}
+
 export async function listarUnidades(usuarioId: string): Promise<Unidade[]> {
   id(usuarioId, 'Usuario');
   return consulta<Unidade>(`
@@ -202,6 +259,36 @@ async function unidadesDaChamada(unidadeId: string): Promise<Unidade[]> {
                   WHEN tu.codigo='CURIA' THEN 2
                   WHEN tu.codigo='PRAESIDIUM' THEN 3 ELSE 4 END,
              uf.sigla NULLS LAST, m.nome, ul.nome, ul.id`, { unidade: unidadeId });
+}
+
+/**
+ * Vice-presidente com cargo atualmente ativo na unidade responsavel.
+ * A consulta usa o ID da unidade (nao seu nome) e nao depende da assinatura
+ * de listar() em oficial.service.ts, que varia entre versoes do projeto.
+ *
+ * O signatario nao e o usuario que salvou a chamada, tampouco o vice
+ * historico da data selecionada: e o titular do cargo no dia de hoje.
+ */
+async function buscarVicePresidenteAtivo(unidadeId: string): Promise<string | null> {
+  const candidatos = await consulta<{ nome: string }>(`
+    SELECT p.nome AS nome
+    FROM legio.membro_cargo_unidade mcu
+    JOIN legio.cargo_legionario cl ON cl.id = mcu.cargo_id
+    JOIN legio.membro m ON m.id = mcu.membro_id
+    JOIN legio.pessoa p ON p.id = m.pessoa_id
+    WHERE mcu.unidade_id = CAST(:unidadeId AS bigint)
+      AND cl.codigo = 'VICE_PRESIDENTE'
+      AND cl.eh_oficial = TRUE
+      AND cl.ativo = TRUE
+      AND mcu.ativo = TRUE
+      AND mcu.data_inicio <= CURRENT_DATE
+      AND (mcu.data_fim IS NULL OR mcu.data_fim >= CURRENT_DATE)
+      AND NULLIF(BTRIM(p.nome), '') IS NOT NULL
+    ORDER BY mcu.data_inicio DESC, mcu.id DESC
+    LIMIT 1
+  `, { unidadeId: id(unidadeId, 'Unidade') });
+
+  return candidatos[0]?.nome.trim() || null;
 }
 
 /** Oficial do cargo na DATA selecionada. A versao salva prevalece ao reler o historico. */
@@ -374,10 +461,11 @@ export async function consultarChamada(usuarioId: string, unidadeIdValor: unknow
   await autorizar(usuarioId,unidadeId);
   const atuais = await unidadesDaChamada(unidadeId);
   if (!atuais.some(u=>u.id===unidadeId)) throw new HttpError(404,'Unidade inativa ou nao encontrada.');
-  const [cab, sugeridos] = await Promise.all([
+  const [cab, sugeridos, vicePresidenteAtivo] = await Promise.all([
     cabecalho(unidadeId,dia),
     consulta<{ proximo: number }>(`SELECT COALESCE(MAX(numero_chamada),0)::integer + 1 AS proximo
-      FROM legio.frequencia_vp_chamada WHERE unidade_id=CAST(:u AS bigint)`, {u:unidadeId})
+      FROM legio.frequencia_vp_chamada WHERE unidade_id=CAST(:u AS bigint)`, {u:unidadeId}),
+    buscarVicePresidenteAtivo(unidadeId)
   ]);
   const [itens, cargoIds] = await Promise.all([
     cab ? itensDaChamada(cab.id) : Promise.resolve([] as ItemBanco[]),
@@ -418,6 +506,7 @@ export async function consultarChamada(usuarioId: string, unidadeIdValor: unknow
   return { unidadeId, dataReuniao:dia, modo, membros, numeroChamada:cab?.numeroChamada ?? (sugeridos[0]?.proximo ?? 1),
     situacao: cab?.situacao ?? 'NOVA', observacao:cab?.observacao ?? '', versao:cab?.versao ?? 0,
     atualizadoEm:cab?.updatedAt ?? null, responsavel:cab?.responsavel ?? null,
+    vicePresidenteAtivo,
     concluidaEm:cab?.concluidaEm ?? null, linhas };
 }
 

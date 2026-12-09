@@ -45,6 +45,7 @@ export type OficialListado = {
 
 export type Aniversariante = {
   oficialId: string;
+  unidadeId: string;
   nome: string;
   nomePreferido: string | null;
   celular: string | null;
@@ -258,6 +259,7 @@ export async function aniversariantes(
       WITH base AS (
         SELECT
           mcu.id::text      AS "oficialId",
+          ul.id::text       AS "unidadeId",
           p.nome,
           p.nome_preferido  AS "nomePreferido",
           p.celular,
@@ -315,6 +317,7 @@ export async function aniversariantes(
       )
       SELECT
         "oficialId",
+        "unidadeId",
         nome,
         "nomePreferido",
         celular,
@@ -555,6 +558,32 @@ function validarData(valor: unknown, obrigatoria = false): string | null {
   return v;
 }
 
+/**
+ * Telefones editados são armazenados em E.164 (+DDI e número).
+ * Contatos brasileiros legados sem DDI são aceitos quando informam DDD
+ * e 8 ou 9 dígitos locais. Outros países devem fornecer +DDI.
+ */
+function telefoneInternacional(valor: unknown, campo: string): string | null {
+  const bruto = texto(valor);
+  if (!bruto) return null;
+  if (!/^[+\d()\s.\-]+$/.test(bruto) || (bruto.match(/\+/g) ?? []).length > 1 ||
+      (bruto.includes('+') && !bruto.startsWith('+'))) {
+    throw new HttpError(400, `${campo} inválido. Use +DDI, DDD e número.`);
+  }
+  let digitos = bruto.replace(/\D/g, '');
+  if (bruto.startsWith('00')) digitos = digitos.slice(2);
+  if (!bruto.startsWith('+') && !bruto.startsWith('00') &&
+      (digitos.length === 10 || digitos.length === 11)) {
+    digitos = `55${digitos}`;
+  }
+  const internacional = `+${digitos}`;
+  if (!/^\+[1-9]\d{7,14}$/.test(internacional) ||
+      (digitos.startsWith('55') && ![12, 13].includes(digitos.length))) {
+    throw new HttpError(400, `${campo} inválido. Exemplo: +5561999878150.`);
+  }
+  return internacional;
+}
+
 /** Leitura com escopo + verificação de permissão administrativa. */
 export async function obter(usuarioId: string, vinculoId: string): Promise<OficialListado & { podeEditar: boolean }> {
   if (!/^\d+$/.test(vinculoId)) throw new HttpError(400, 'Oficial inválido.');
@@ -603,6 +632,8 @@ export async function atualizar(
   const numero = input.numeroMandato === null || input.numeroMandato === undefined
     ? null : Number(input.numeroMandato);
   const email = texto(input.email)?.toLowerCase() ?? null;
+  const celular = telefoneInternacional(input.celular, 'Celular');
+  const telefone = telefoneInternacional(input.telefone, 'Telefone');
   if (!nome || nome.length > 255) throw new HttpError(400, 'Informe um nome válido.');
   if (!unidadeId || !/^\d+$/.test(unidadeId)) throw new HttpError(400, 'Unidade inválida.');
   if (!cargo) throw new HttpError(400, 'Informe o cargo.');
@@ -689,7 +720,7 @@ export async function atualizar(
     `, { replacements: {
       pessoaId: vinculo.pessoa_id, nome,
       nomePreferido: texto(input.nomePreferido), email,
-      celular: texto(input.celular), telefone: texto(input.telefone),
+      celular, telefone,
       nascimento: validarData(input.dataNascimento), diretor, ordenacao, ...endereco
     }, transaction });
     await sequelize.query(`

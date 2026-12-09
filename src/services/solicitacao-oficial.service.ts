@@ -378,9 +378,23 @@ export async function buscarMembros(busca: string): Promise<Array<{
   );
 }
 
-/** Catalogos para o formulario. */
+/**
+ * Catalogos para o formulario de Novo Oficial.
+ * O campo cidade e usado pela linha secundaria do seletor do Frontend.
+ * Quando houver uma subdivisao local cadastrada, inclui a RA/localidade
+ * e a UF no texto exibido, sem modificar os valores de municipioNome,
+ * subdivisaoLocalNome e ufSigla enviados separadamente.
+ */
 export async function catalogos(): Promise<{
-  unidades: Array<{ id: string; nome: string; tipo: string; cidade: string | null }>;
+  unidades: Array<{
+    id: string;
+    nome: string;
+    tipo: string;
+    cidade: string | null;
+    municipioNome: string | null;
+    subdivisaoLocalNome: string | null;
+    ufSigla: string | null;
+  }>;
   cargos: Array<{ id: number; codigo: string; nome: string }>;
 }> {
 
@@ -389,18 +403,50 @@ export async function catalogos(): Promise<{
     nome: string;
     tipo: string;
     cidade: string | null;
+    municipioNome: string | null;
+    subdivisaoLocalNome: string | null;
+    ufSigla: string | null;
   }>(
     `
       SELECT
         ul.id::text AS id,
         ul.nome,
-        tu.codigo   AS tipo,
-        mun_catalogo.nome AS cidade
+        tu.codigo AS tipo,
+        CONCAT_WS(' — ',
+          CASE
+            WHEN NULLIF(BTRIM(sl_catalogo.nome), '') IS NOT NULL THEN
+              CASE
+                WHEN uf_catalogo.sigla = 'DF' THEN
+                  CASE
+                    WHEN BTRIM(sl_catalogo.nome) ILIKE 'RA %'
+                      OR BTRIM(sl_catalogo.nome) ILIKE 'REGIÃO ADMINISTRATIVA%'
+                    THEN BTRIM(sl_catalogo.nome)
+                    ELSE 'RA ' || BTRIM(sl_catalogo.nome)
+                  END
+                ELSE 'LOCALIDADE ' || BTRIM(sl_catalogo.nome)
+              END
+            ELSE NULL
+          END,
+          NULLIF(BTRIM(mun_catalogo.nome), ''),
+          NULLIF(BTRIM(uf_catalogo.sigla), '')
+        ) AS cidade,
+        mun_catalogo.nome AS "municipioNome",
+        sl_catalogo.nome AS "subdivisaoLocalNome",
+        uf_catalogo.sigla AS "ufSigla"
       FROM legio.unidade_legionaria ul
       JOIN legio.tipo_unidade tu
         ON tu.id = ul.tipo_unidade_id
       LEFT JOIN legio.municipio mun_catalogo
         ON mun_catalogo.id = ul.municipio_id
+      LEFT JOIN legio.uf uf_catalogo
+        ON uf_catalogo.id = mun_catalogo.id_uf
+      LEFT JOIN legio.igreja igreja_catalogo
+        ON igreja_catalogo.id = ul.igreja_id
+      LEFT JOIN legio.subdivisao_local sl_catalogo
+        ON sl_catalogo.id = COALESCE(
+          ul.subdivisao_local_id, igreja_catalogo.subdivisao_local_id
+        )
+       AND sl_catalogo.municipio_id = ul.municipio_id
       WHERE ul.ativo = TRUE
       ORDER BY tu.ordem_hierarquica NULLS LAST, ul.nome
     `,

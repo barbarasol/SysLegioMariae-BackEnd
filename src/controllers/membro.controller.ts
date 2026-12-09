@@ -51,6 +51,21 @@ export async function listar(
 
     res.json(membros);
   } catch (error) {
+    // Diagnóstico local: não expõe SQL, filtros, token nem dados pessoais ao cliente.
+    // Preserva a resposta HTTP original e a execução do middleware de erros.
+    const falha = error as {
+      name?: string;
+      message?: string;
+      parent?: { code?: string; message?: string; position?: string };
+      original?: { code?: string; message?: string; position?: string };
+    };
+    console.error('[GET /api/membros] Falha ao listar:', {
+      tipo: falha?.name ?? 'Erro desconhecido',
+      mensagem: falha?.message ?? String(error),
+      codigoPostgres: falha?.parent?.code ?? falha?.original?.code ?? null,
+      mensagemPostgres: falha?.parent?.message ?? falha?.original?.message ?? null,
+      posicaoSQL: falha?.parent?.position ?? falha?.original?.position ?? null
+    });
     next(error);
   }
 }
@@ -197,4 +212,19 @@ export async function obterParaEdicao(req: AuthenticatedRequest, res: Response, 
 export async function atualizarCadastro(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   try { res.json(await membroEdicaoService.atualizarCadastro(idUsuario(req), req.params.id, req.body)); }
   catch (error) { next(error); }
+}
+
+/** GET /api/membros/aniversariantes?unidadeId=...&mes=...&dia=... ou &diaInicio=...&diaFim=... */
+export async function aniversariantes(
+  req: AuthenticatedRequest, res: Response, next: NextFunction
+): Promise<void> {
+  try {
+    res.json(await membroService.listarAniversariantes(idUsuario(req), {
+      unidadeId: queryString(req.query.unidadeId),
+      mes: queryString(req.query.mes),
+      dia: queryString(req.query.dia),
+      diaInicio: queryString(req.query.diaInicio),
+      diaFim: queryString(req.query.diaFim)
+    }));
+  } catch (error) { next(error); }
 }
