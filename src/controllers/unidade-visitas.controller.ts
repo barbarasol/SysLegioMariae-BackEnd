@@ -24,3 +24,29 @@ export async function excluir(req: AuthenticatedRequest, res: Response, next: Ne
   try { res.json(await service.excluir(usuario(req), req.params.unidadeId, req.params.visitaId)); }
   catch (erro) { next(erro); }
 }
+
+/** Consulta todas as filiadas diretas e as visitas do ano (incluindo não visitadas). */
+export async function listarFiliadas(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(await service.listarFiliadas(usuario(req), req.params.unidadeId, req.query.ano, req.query.mes));
+  } catch (erro) { next(erro); }
+}
+
+/** Novas operações contextualizadas na unidade superior e na filiada visitada. */
+export async function criarFiliada(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.status(201).json(await service.criar(usuario(req), req.params.filiadaId, req.body, req.params.unidadeId));
+  } catch (erro) { next(erro); }
+}
+
+export async function atualizarFiliada(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(await service.atualizar(usuario(req), req.params.filiadaId, req.params.visitaId, req.body, req.params.unidadeId));
+  } catch (erro) { next(erro); }
+}
+
+export async function excluirFiliada(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    res.json(await service.excluir(usuario(req), req.params.filiadaId, req.params.visitaId, req.params.unidadeId));
+  } catch (erro) { next(erro); }
+}

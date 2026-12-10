@@ -21,6 +21,7 @@ import controleVersaoRouter from './routes/controle-versao.routes.js';
 import mapaMundialRoutes from './routes/mapa-mundial.routes.js';
 import tesourariaRoutes from './routes/tesouraria.routes.js';
 import frequenciaRoutes from './routes/frequencia.routes.js';
+import estruturaEclesiasticaRoutes from './routes/estrutura-eclesiastica.routes.js';
 
 
 dotenv.config();
@@ -101,6 +102,11 @@ app.use('/api/tesouraria', tesourariaRoutes);
 app.use(
   '/api/frequencia', frequenciaRoutes
 )
+
+app.use(
+  '/api/estrutura-eclesiastica',
+  estruturaEclesiasticaRoutes
+);
 
 app.use(
   errorMiddleware
