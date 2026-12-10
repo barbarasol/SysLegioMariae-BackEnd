@@ -110,6 +110,8 @@ type IgrejaRow = {
   unidade_referencia_nome?: string | null;
   total_conselhos?: number;
   total_praesidia?: number;
+  estrutura_eclesiastica_id?: string | null;
+  igreja_superior_id?: string | null;
 };
 
 
@@ -216,6 +218,8 @@ export type CriarIgrejaInput = {
   cadastrarVinculoCepRa?: boolean;
   distanciaConselho?: number | string | null;
   horasDistanciaConselho?: string | null;
+  estruturaEclesiasticaId?: string | null;
+  igrejaSuperiorId?: string | null;
 };
 
 export type CriarUfInput = {
@@ -403,6 +407,8 @@ export type IgrejaOpcao = {
   distanciaConselhoConsulta?: number | null;
   horasDistanciaConselhoConsulta?: string | null;
   unidadeReferenciaConsulta?: string | null;
+  estruturaEclesiasticaId?: string | null;
+  igrejaSuperiorId?: string | null;
 };
 
 export type CodigoPostalOpcao = {
@@ -2144,6 +2150,55 @@ function normalizarHorasDistanciaConselho(valor: unknown): string | null {
   return texto;
 }
 
+/** A vinculação eclesiástica é administrada exclusivamente pelo PLATFORM_OWNER.
+ * Alterações aos demais campos continuam com as permissões existentes.
+ * O servidor compara com os valores persistidos para não bloquear edição comum.
+ */
+async function validarVinculosIgreja(
+  usuarioId: string,
+  estruturaId: string | null,
+  superiorId: string | null,
+  estruturaAnterior: string | null,
+  superiorAnterior: string | null,
+  igrejaId: string | null,
+  transaction: Transaction
+): Promise<void> {
+  if (estruturaId === estruturaAnterior && superiorId === superiorAnterior) return;
+
+  const autorizado = await sequelize.query<{ permitido: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.usuario u
+      JOIN legio.usuario_perfil_global upg ON upg.usuario_id = u.id
+      JOIN legio.perfil_acesso pa ON pa.id = upg.perfil_id
+      WHERE u.id = CAST(:usuarioId AS bigint)
+        AND u.status = 'ATIVO' AND pa.ativo = TRUE
+        AND pa.codigo = 'PLATFORM_OWNER'
+    ) AS permitido
+  `, { replacements: { usuarioId }, type: QueryTypes.SELECT, transaction });
+  if (!autorizado[0]?.permitido) {
+    throw new HttpError(403, 'Somente PLATFORM_OWNER pode alterar os vínculos eclesiásticos.');
+  }
+
+  if (estruturaId) {
+    const encontradas = await sequelize.query<{ id: string }>(`
+      SELECT id::text FROM legio.estrutura_eclesiastica
+      WHERE id = CAST(:estruturaId AS bigint) AND ativo = TRUE
+      LIMIT 1
+    `, { replacements: { estruturaId }, type: QueryTypes.SELECT, transaction });
+    if (!encontradas[0]) throw new HttpError(400, 'Estrutura eclesiástica inexistente ou inativa.');
+  }
+  if (superiorId) {
+    if (igrejaId === superiorId) throw new HttpError(400, 'Uma igreja não pode ser superior de si mesma.');
+    const encontradas = await sequelize.query<{ id: string }>(`
+      SELECT id::text FROM legio.igreja
+      WHERE id = CAST(:superiorId AS bigint) AND status = 'ATIVA'
+      LIMIT 1
+    `, { replacements: { superiorId }, type: QueryTypes.SELECT, transaction });
+    if (!encontradas[0]) throw new HttpError(400, 'Igreja superior inexistente ou inativa.');
+  }
+  // O gatilho da migração 002 rejeita vínculos circulares, inclusive em edições.
+}
+
 /** Lista igrejas ativas por recorte geográfico, sem exigir município. */
 export async function listarIgrejas(
   municipioIdValor?: unknown,
@@ -2202,6 +2257,7 @@ export async function listarIgrejas(
         i.bairro, i.celular, i.telefone, i.telefone2,
         i.email, i.site,
         i.distancia_conselho, i.horas_distancia_conselho,
+        i.estrutura_eclesiastica_id::text, i.igreja_superior_id::text,
         unidade_ref.distancia_conselho AS distancia_unidade_conselho,
         unidade_ref.horas_distancia_conselho AS horas_distancia_unidade_conselho,
         unidade_ref.nome AS unidade_referencia_nome
@@ -2287,7 +2343,9 @@ export async function listarIgrejas(
       : (item.distancia_conselho == null ? null : Number(item.distancia_conselho)),
     horasDistanciaConselhoConsulta: item.horas_distancia_unidade_conselho?.trim()
       || item.horas_distancia_conselho?.trim() || null,
-    unidadeReferenciaConsulta: item.unidade_referencia_nome ?? null
+    unidadeReferenciaConsulta: item.unidade_referencia_nome ?? null,
+    estruturaEclesiasticaId: item.estrutura_eclesiastica_id ?? null,
+    igrejaSuperiorId: item.igreja_superior_id ?? null
   }));
 }
 
@@ -2319,6 +2377,8 @@ export async function criarIgreja(
   const site = normalizarTextoOpcional(input.site);
   const distanciaConselho = normalizarDistanciaConselho(input.distanciaConselho);
   const horasDistanciaConselho = normalizarHorasDistanciaConselho(input.horasDistanciaConselho);
+  const estruturaEclesiasticaId = input.estruturaEclesiasticaId ? normalizarId(input.estruturaEclesiasticaId, "uma estrutura eclesiástica") : null;
+  const igrejaSuperiorId = input.igrejaSuperiorId ? normalizarId(input.igrejaSuperiorId, "uma Igreja superior") : null;
 
   if (!nome) {
     throw new HttpError(400, 'Informe o nome da Igreja/Paróquia/Sede.');
@@ -2339,36 +2399,11 @@ export async function criarIgreja(
   });
 
   return sequelize.transaction(async (transaction) => {
-    const duplicadas = await sequelize.query<{
-      id: string;
-      status: string;
-    }>(
-      `
-        SELECT id::text, status
-        FROM legio.igreja
-        WHERE id_municipio = CAST(:municipioId AS integer)
-          AND lower(btrim(nome)) = lower(btrim(:nome))
-        LIMIT 1
-      `,
-      {
-        replacements: {
-          municipioId,
-          nome
-        },
-        type: QueryTypes.SELECT,
-        transaction
-      }
-    );
+    // Igrejas com o mesmo nome podem existir na mesma RA e município.
+    // A identidade do cadastro é exclusivamente legio.igreja.id.
+    // Não bloquear inserção por coincidência de denominação.
 
-    if (duplicadas.length > 0) {
-      const existente = duplicadas[0];
-      const detalhe = existente.status === 'ATIVA'
-        ? 'Já existe uma Igreja/Paróquia/Sede ativa com esse nome nessa localidade.'
-        : 'Já existe uma Igreja/Paróquia/Sede inativa com esse nome nessa localidade. Reative o cadastro existente em vez de criar outro.';
-
-      throw new HttpError(409, detalhe);
-    }
-
+    await validarVinculosIgreja(usuarioId, estruturaEclesiasticaId, igrejaSuperiorId, null, null, null, transaction);
     await cadastrarMapeamentoCepRa(input.cadastrarVinculoCepRa, endereco.codigoPostal,
       municipioId, endereco.subdivisaoLocalId, usuarioId, transaction);
 
@@ -2385,6 +2420,7 @@ export async function criarIgreja(
           site,
           distancia_conselho,
           horas_distancia_conselho,
+          estrutura_eclesiastica_id, igreja_superior_id,
           id_municipio,
           subdivisao_local_id,
           codigo_postal,
@@ -2407,6 +2443,7 @@ export async function criarIgreja(
           :site,
           CAST(:distanciaConselho AS numeric(9,2)),
           :horasDistanciaConselho,
+          CAST(:estruturaEclesiasticaId AS bigint), CAST(:igrejaSuperiorId AS bigint),
           CAST(:municipioId AS integer),
           CAST(:subdivisaoLocalId AS bigint),
           :codigoPostal,
@@ -2435,7 +2472,8 @@ export async function criarIgreja(
           email,
           site,
           distancia_conselho,
-          horas_distancia_conselho
+          horas_distancia_conselho,
+          estrutura_eclesiastica_id::text, igreja_superior_id::text
       `,
       {
         replacements: {
@@ -2448,6 +2486,7 @@ export async function criarIgreja(
           site,
           distanciaConselho,
           horasDistanciaConselho,
+          estruturaEclesiasticaId, igrejaSuperiorId,
           municipioId,
           subdivisaoLocalId: endereco.subdivisaoLocalId,
           codigoPostal: endereco.codigoPostal,
@@ -2481,7 +2520,9 @@ export async function criarIgreja(
       email: igreja.email ?? email,
       site: igreja.site ?? site,
       distanciaConselho: igreja.distancia_conselho == null ? null : Number(igreja.distancia_conselho),
-      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null
+      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null,
+      estruturaEclesiasticaId: igreja.estrutura_eclesiastica_id ?? null,
+      igrejaSuperiorId: igreja.igreja_superior_id ?? null
     };
   });
 }
@@ -2601,20 +2642,33 @@ export async function atualizarIgreja(
     codigoPostal: endereco.codigoPostal,
     subdivisaoLocalId: endereco.subdivisaoLocalId,
     distanciaConselho: normalizarDistanciaConselho(input.distanciaConselho),
-    horasDistanciaConselho: normalizarHorasDistanciaConselho(input.horasDistanciaConselho)
+    horasDistanciaConselho: normalizarHorasDistanciaConselho(input.horasDistanciaConselho),
+    estruturaEclesiasticaId: input.estruturaEclesiasticaId ? normalizarId(input.estruturaEclesiasticaId, "uma estrutura eclesiástica") : null,
+    igrejaSuperiorId: input.igrejaSuperiorId ? normalizarId(input.igrejaSuperiorId, "uma Igreja superior") : null
   };
   return sequelize.transaction(async (transaction) => {
     const atuais = await sequelize.query<{
       id: string;
       id_municipio: string;
       usu_inc_id: string | null;
+      estrutura_eclesiastica_id: string | null;
+      igreja_superior_id: string | null;
     }>(`
-      SELECT id::text, id_municipio::text, usu_inc_id::text
+      SELECT id::text, id_municipio::text, usu_inc_id::text,
+             estrutura_eclesiastica_id::text, igreja_superior_id::text
       FROM legio.igreja
       WHERE id = CAST(:igrejaId AS bigint) AND status = 'ATIVA'
       FOR UPDATE
     `, { replacements: { igrejaId }, type: QueryTypes.SELECT, transaction });
     if (!atuais[0]) throw new HttpError(404, 'Igreja/Paróquia/Sede não encontrada ou inativa.');
+    // Chamadas legadas podem omitir os novos campos. Nesse caso, conservar
+    // os vínculos persistidos e não exigir permissão eclesiástica adicional.
+    if (input.estruturaEclesiasticaId === undefined) {
+      campos.estruturaEclesiasticaId = atuais[0].estrutura_eclesiastica_id;
+    }
+    if (input.igrejaSuperiorId === undefined) {
+      campos.igrejaSuperiorId = atuais[0].igreja_superior_id;
+    }
     const permissoes = await sequelize.query<{ pode_editar: boolean }>(`
       SELECT EXISTS (
         SELECT 1 FROM legio.usuario u
@@ -2641,13 +2695,10 @@ export async function atualizarIgreja(
     if (!permissoes[0]?.pode_editar) {
       throw new HttpError(403, 'Seu perfil não pode editar esta Igreja/Paróquia/Sede.');
     }
-    const repetidos = await sequelize.query<{ id: string }>(`
-      SELECT id::text FROM legio.igreja
-      WHERE id <> CAST(:igrejaId AS bigint)
-        AND id_municipio = CAST(:municipioId AS integer)
-        AND lower(btrim(nome)) = lower(btrim(:nome)) LIMIT 1
-    `, { replacements: { igrejaId, municipioId, nome }, type: QueryTypes.SELECT, transaction });
-    if (repetidos[0]) throw new HttpError(409, 'Já existe uma Igreja/Paróquia/Sede com esse nome no município.');
+    await validarVinculosIgreja(usuarioId, campos.estruturaEclesiasticaId, campos.igrejaSuperiorId,
+      atuais[0].estrutura_eclesiastica_id, atuais[0].igreja_superior_id, igrejaId, transaction);
+    // Não bloquear a edição por homônimos no mesmo município/RA.
+    // O identificador da igreja permanece sendo sua chave primária.
     await cadastrarMapeamentoCepRa(input.cadastrarVinculoCepRa, endereco.codigoPostal,
       municipioId, endereco.subdivisaoLocalId, usuarioId, transaction);
     const resultado = await sequelize.query<IgrejaRow>(`
@@ -2658,6 +2709,8 @@ export async function atualizarIgreja(
         email = :email, site = :site,
         distancia_conselho = CAST(:distanciaConselho AS numeric(9,2)),
         horas_distancia_conselho = :horasDistanciaConselho,
+        estrutura_eclesiastica_id = CAST(:estruturaEclesiasticaId AS bigint),
+        igreja_superior_id = CAST(:igrejaSuperiorId AS bigint),
         subdivisao_local_id = CAST(:subdivisaoLocalId AS bigint),
         codigo_postal = :codigoPostal, logradouro = :logradouro,
         numero_logradouro = :numeroLogradouro, complemento = :complemento,
@@ -2667,7 +2720,8 @@ export async function atualizarIgreja(
       RETURNING id::text, nome, padre, status, subdivisao_local_id::text,
         codigo_postal, logradouro, numero_logradouro, complemento,
         bairro, celular, telefone, telefone2, email, site,
-        distancia_conselho, horas_distancia_conselho
+        distancia_conselho, horas_distancia_conselho,
+        estrutura_eclesiastica_id::text, igreja_superior_id::text
     `, {
       replacements: { igrejaId, municipioId, usuarioId, ...campos },
       type: QueryTypes.SELECT, transaction
@@ -2686,7 +2740,9 @@ export async function atualizarIgreja(
       telefone2: igreja.telefone2 ?? null, email: igreja.email ?? null,
       site: igreja.site ?? null,
       distanciaConselho: igreja.distancia_conselho == null ? null : Number(igreja.distancia_conselho),
-      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null
+      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null,
+      estruturaEclesiasticaId: igreja.estrutura_eclesiastica_id ?? null,
+      igrejaSuperiorId: igreja.igreja_superior_id ?? null
     };
   });
 }

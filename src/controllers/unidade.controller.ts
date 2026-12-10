@@ -344,7 +344,9 @@ export async function criarIgreja(
       email,
       site,
       distanciaConselho,
-      horasDistanciaConselho
+      horasDistanciaConselho,
+      estruturaEclesiasticaId,
+      igrejaSuperiorId
     } = req.body ?? {};
 
     const igreja = await unidadeService.criarIgreja({
@@ -367,6 +369,8 @@ export async function criarIgreja(
       site,
       distanciaConselho,
       horasDistanciaConselho,
+      estruturaEclesiasticaId,
+      igrejaSuperiorId,
       usuarioId
     });
 
