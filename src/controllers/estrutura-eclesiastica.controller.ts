@@ -4,6 +4,7 @@ import { QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import { HttpError } from '../utils/http-error.js';
 import * as service from '../services/estrutura-eclesiastica.service.js';
+import * as pendenciasService from '../services/pendencias-eclesiasticas.service.js';
 
 /** Autoriza alterações exclusivamente para perfil global ativo PLATFORM_OWNER.
  *  Não utiliza informações de perfil vindas do Frontend ou do JWT.
@@ -59,5 +60,14 @@ export async function atualizar(req: AuthenticatedRequest, res: Response, next: 
   try {
     await exigirPermissao(req);
     res.json(await service.atualizar(req.params.id, req.body));
+  } catch (erro) { next(erro); }
+}
+
+/** Caixa de entrada administrativa: apenas PLATFORM_OWNER pode consultar dados de todas as igrejas. */
+export async function pendenciasPlatformOwner(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    await exigirPermissao(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await pendenciasService.listarPendencias());
   } catch (erro) { next(erro); }
 }
