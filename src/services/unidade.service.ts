@@ -2637,8 +2637,13 @@ export async function atualizarIgreja(
     site: valor(input.site),
     numeroLogradouro: maiusculo(input.numeroLogradouro),
     complemento: maiusculo(input.complemento),
-    logradouro: maiusculo(endereco.logradouro),
-    bairro: maiusculo(endereco.bairro),
+    // Na EDICAO, o endereço digitado pelo usuario prevalece sobre os dados
+    // padronizados do servico de CEP. A consulta do CEP continua validando
+    // municipio e RA, mas nao pode desfazer uma correcao manual.
+    // undefined preserva o comportamento de clientes legados que omitem campos;
+    // null / string vazia permitem limpar explicitamente o valor cadastrado.
+    logradouro: maiusculo(input.logradouro !== undefined ? input.logradouro : endereco.logradouro),
+    bairro: maiusculo(input.bairro !== undefined ? input.bairro : endereco.bairro),
     codigoPostal: endereco.codigoPostal,
     subdivisaoLocalId: endereco.subdivisaoLocalId,
     distanciaConselho: normalizarDistanciaConselho(input.distanciaConselho),
