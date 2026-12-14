@@ -259,6 +259,8 @@ export type UnidadeResumo = {
   tipo: string;
   cidade: string | null;
   estadoRegiao: string | null;
+  subdivisaoLocalNome: string | null;
+  ufSigla: string | null;
   unidadeSuperiorId: string | null;
   statusAprovacao: string;
 };
@@ -2773,6 +2775,8 @@ export async function listar(
     tipo: string;
     cidade: string | null;
     estado_regiao: string | null;
+    subdivisao_local_nome: string | null;
+    uf_sigla: string | null;
     unidade_superior_id: string | null;
     status_aprovacao: string;
   }>(
@@ -2784,6 +2788,8 @@ export async function listar(
         tu.codigo AS tipo,
         m.nome AS cidade,
         uf.nome AS estado_regiao,
+        uf.sigla AS uf_sigla,
+        sl.nome AS subdivisao_local_nome,
         ul.unidade_superior_id::text,
         ul.status_aprovacao
       FROM legio.unidade_legionaria ul
@@ -2791,6 +2797,9 @@ export async function listar(
         ON tu.id = ul.tipo_unidade_id
       LEFT JOIN legio.municipio m ON m.id = ul.municipio_id
       LEFT JOIN legio.uf uf ON uf.id = m.id_uf
+      LEFT JOIN legio.igreja i ON i.id = ul.igreja_id
+      LEFT JOIN legio.subdivisao_local sl
+        ON sl.id = COALESCE(ul.subdivisao_local_id, i.subdivisao_local_id)
       WHERE ul.ativo = TRUE
         AND ul.status_aprovacao = 'APROVADA'
         AND (
@@ -2816,6 +2825,8 @@ export async function listar(
     tipo: item.tipo,
     cidade: item.cidade,
     estadoRegiao: item.estado_regiao,
+    subdivisaoLocalNome: item.subdivisao_local_nome,
+    ufSigla: item.uf_sigla,
     unidadeSuperiorId: item.unidade_superior_id,
     statusAprovacao: item.status_aprovacao
   }));
