@@ -78,6 +78,7 @@ export type FiltrosListarUsuarios = {
   email?: string;
   ordenarPor?: 'nome' | 'cpf' | 'celular' | 'email';
   direcao?: 'asc' | 'desc';
+  somentePendentes?: boolean;
 };
 
 export type UsuarioLista = {
@@ -117,6 +118,10 @@ export type UnidadeDisponivel = {
   tipoCodigo: string;
   tipoNome: string;
   statusAprovacao: string;
+  /** Localização física da unidade para distinguir nomes homônimos. */
+  subdivisaoLocalNome: string | null;
+  municipioNome: string | null;
+  ufSigla: string | null;
 };
 
 export type AcessoUnidade = {
@@ -971,6 +976,9 @@ Promise<UnidadeDisponivel[]> {
       tipo_codigo: string;
       tipo_nome: string;
       status_aprovacao: string;
+      subdivisao_local_nome: string | null;
+      municipio_nome: string | null;
+      uf_sigla: string | null;
     }>(
       `
         SELECT
@@ -979,15 +987,29 @@ Promise<UnidadeDisponivel[]> {
           ul.nome_reduzido,
           tu.codigo AS tipo_codigo,
           tu.nome AS tipo_nome,
-          ul.status_aprovacao
+          ul.status_aprovacao,
+          sl.nome AS subdivisao_local_nome,
+          m.nome AS municipio_nome,
+          uf.sigla AS uf_sigla
         FROM legio.unidade_legionaria ul
         INNER JOIN legio.tipo_unidade tu
           ON tu.id = ul.tipo_unidade_id
+        LEFT JOIN legio.municipio m
+          ON m.id = ul.municipio_id
+        LEFT JOIN legio.uf uf
+          ON uf.id = m.id_uf
+        LEFT JOIN legio.subdivisao_local sl
+          ON sl.id = ul.subdivisao_local_id
+         AND sl.municipio_id = ul.municipio_id
         WHERE ul.ativo = TRUE
         ORDER BY
           tu.ordem_hierarquica NULLS LAST,
           tu.nome,
-          ul.nome
+          ul.nome,
+          uf.sigla NULLS LAST,
+          m.nome NULLS LAST,
+          sl.nome NULLS LAST,
+          ul.id
       `,
       {
         type:
@@ -1008,7 +1030,13 @@ Promise<UnidadeDisponivel[]> {
       tipoNome:
         unidade.tipo_nome,
       statusAprovacao:
-        unidade.status_aprovacao
+        unidade.status_aprovacao,
+      subdivisaoLocalNome:
+        unidade.subdivisao_local_nome,
+      municipioNome:
+        unidade.municipio_nome,
+      ufSigla:
+        unidade.uf_sigla
     })
   );
 }
@@ -1575,6 +1603,19 @@ export async function removerAcessoUnidade(
   );
 }
 
+/** Quantidade de solicitações aguardando aprovação administrativa. */
+export async function contarSolicitacoesPendentes(): Promise<number> {
+  const [resultado] = await sequelize.query<{ total: string }>(
+    `SELECT COUNT(*)::text AS total
+       FROM legio.usuario_solicitacao_acesso sac
+       INNER JOIN legio.usuario u ON u.id = sac.usuario_id
+      WHERE sac.status = 'PENDENTE'
+        AND u.status <> 'INATIVO'`,
+    { type: QueryTypes.SELECT }
+  );
+  return Number(resultado?.total ?? 0);
+}
+
 export async function listar(
   filtros: FiltrosListarUsuarios = {}
 ): Promise<UsuarioLista[]> {
@@ -1657,6 +1698,8 @@ export async function listar(
         WHERE
           u.status <> 'INATIVO'
 
+          AND (:somentePendentes = FALSE OR sac.status = 'PENDENTE')
+
           AND
           (
             :nome = ''
@@ -1708,6 +1751,7 @@ export async function listar(
       `,
       {
         replacements: {
+          somentePendentes: filtros.somentePendentes === true,
           nome,
           cpf,
           celular,
@@ -2186,8 +2230,27 @@ function validarTelefoneCadastro(valor: unknown, brasil: boolean, obrigatorio: b
   return e164;
 }
 
-/** Confere CPF e e-mail sem retornar dados da pessoa/conta. */
-export async function verificarCadastroExistente(input: { cpf?: unknown; email?: unknown }): Promise<{ disponivel: boolean }> {
+/** Nome normalizado apenas para conferir a identidade declarada no cadastro.
+ * Essa conferência NÃO substitui a aprovação administrativa da solicitação.
+ */
+function normalizarNomeVinculo(valor: unknown): string {
+  return String(valor ?? '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLocaleUpperCase('pt-BR')
+    .replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Verifica a disponibilidade da PRIMEIRA conta de login.
+ * Uma pessoa já cadastrada como oficial pode não ter legio.usuario.
+ * Caso o CPF ainda não exista no cadastro da pessoa, seu e-mail pode
+ * identificar uma candidatura de vínculo, validada novamente na criação.
+ * Não devolve dados pessoais nem permite o acesso por esta consulta.
+ */
+export async function verificarCadastroExistente(
+  input: { cpf?: unknown; email?: unknown },
+  transaction?: Transaction
+): Promise<{ disponivel: boolean }> {
   const email = normalizarEmail(input.email);
   const cpf = String(input.cpf ?? '').replace(/\D/g, '');
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -2196,18 +2259,42 @@ export async function verificarCadastroExistente(input: { cpf?: unknown; email?:
   if (cpf && !validarCpfCadastro(cpf)) {
     throw new HttpError(400, 'CPF inválido.');
   }
-  const resultados = await sequelize.query<{ existe: boolean }>(
+
+  const [resultado] = await sequelize.query<{ bloqueado: boolean }>(
     `SELECT (
-      EXISTS (SELECT 1 FROM legio.usuario u WHERE lower(u.email) = :email)
-      OR EXISTS (SELECT 1 FROM legio.pessoa p WHERE lower(COALESCE(p.email, '')) = :email)
+      -- Um e-mail não pode ser utilizado por duas contas de login.
+      EXISTS (
+        SELECT 1 FROM legio.usuario u WHERE lower(trim(u.email)) = :email
+      )
+      -- O CPF não pode ser associado a um segundo usuário.
+      OR (:cpf <> '' AND EXISTS (
+        SELECT 1 FROM legio.usuario u
+        JOIN legio.pessoa p ON p.id = u.pessoa_id
+        WHERE regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') = :cpf
+      ))
+      -- CPF já registrado em pessoa com outro e-mail: revisão manual.
       OR (:cpf <> '' AND EXISTS (
         SELECT 1 FROM legio.pessoa p
         WHERE regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') = :cpf
+          AND lower(trim(COALESCE(p.email, ''))) NOT IN ('', :email)
       ))
-    ) AS existe`,
-    { replacements: { cpf, email }, type: QueryTypes.SELECT }
+      -- E-mail no cadastro de pessoa pode ser reutilizado somente
+      -- se a pessoa estiver sem CPF ou com o mesmo CPF informado.
+      OR EXISTS (
+        SELECT 1 FROM legio.pessoa p
+        WHERE lower(trim(COALESCE(p.email, ''))) = :email
+          AND :cpf <> ''
+          AND regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') NOT IN ('', :cpf)
+      )
+      -- Identidade ambígua: impedir associação automática.
+      OR (SELECT COUNT(*) FROM legio.pessoa p
+          WHERE lower(trim(COALESCE(p.email, ''))) = :email) > 1
+      OR (:cpf <> '' AND (SELECT COUNT(*) FROM legio.pessoa p
+          WHERE regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') = :cpf) > 1)
+    ) AS bloqueado`,
+    { replacements: { cpf, email }, type: QueryTypes.SELECT, transaction }
   );
-  return { disponivel: resultados[0]?.existe !== true };
+  return { disponivel: resultado?.bloqueado !== true };
 }
 
 export async function criar(
@@ -2301,7 +2388,7 @@ export async function criar(
     async (transaction) => {
 
       // Revalidar no momento da gravação, mesmo que a verificação prévia tenha passado.
-      const disponibilidade = await verificarCadastroExistente({ cpf, email });
+      const disponibilidade = await verificarCadastroExistente({ cpf, email }, transaction);
       if (!disponibilidade.disponivel) {
         throw new HttpError(409,
           'Cadastro já existente. O CPF ou e-mail informado já consta em nosso sistema. Entre em contato com o suporte: syslegiomariae@gmail.com.');
@@ -2351,6 +2438,7 @@ export async function criar(
         id: string;
         nome: string;
         nome_preferido: string | null;
+        cpf?: string | null;
       };
 
       let pessoa: PessoaCadastroRow | undefined;
@@ -2418,6 +2506,55 @@ export async function criar(
           }
 
           pessoa = pessoaExistente;
+          pessoaReutilizada = true;
+        }
+      }
+
+      if (!pessoa) {
+        // Oficial ou legionário previamente cadastrado apenas pelo e-mail.
+        // Somente vincular quando houver UMA pessoa, sem login, com nome
+        // correspondente e CPF ausente (ou igual ao informado).
+        const pessoasComEmail = await sequelize.query<PessoaCadastroRow>(
+          `SELECT id::text, nome, nome_preferido, cpf
+           FROM legio.pessoa
+           WHERE lower(trim(COALESCE(email, ''))) = :email
+           ORDER BY id LIMIT 2 FOR UPDATE`,
+          { replacements: { email }, type: QueryTypes.SELECT, transaction }
+        );
+        if (pessoasComEmail.length > 1) {
+          throw new HttpError(409,
+            'Há mais de uma pessoa com esse e-mail. Solicite a regularização do cadastro.');
+        }
+        const candidata = pessoasComEmail[0];
+        if (candidata) {
+          const cpfExistente = String(candidata.cpf ?? '').replace(/\D/g, '');
+          if (cpfExistente && cpfExistente !== (cpf ?? '')) {
+            throw new HttpError(409,
+              'O cadastro da pessoa possui CPF diferente. Solicite conferência administrativa.');
+          }
+          if (normalizarNomeVinculo(candidata.nome) !== normalizarNomeVinculo(nome)) {
+            throw new HttpError(409,
+              'Os dados da pessoa já cadastrada precisam ser conferidos pelo administrador.');
+          }
+          const usuariosDaPessoa = await sequelize.query<UsuarioExistenteRow>(
+            `SELECT id::text FROM legio.usuario
+             WHERE pessoa_id = CAST(:pessoaId AS bigint) LIMIT 1`,
+            { replacements: { pessoaId: candidata.id }, type: QueryTypes.SELECT, transaction }
+          );
+          if (usuariosDaPessoa.length) {
+            throw new HttpError(409, 'Esta pessoa já possui conta de usuário.');
+          }
+          // O CPF informado fica vinculado à pessoa existente; a conta ainda
+          // depende da aprovação administrativa e não recebe permissões.
+          if (!cpfExistente && cpf) {
+            await sequelize.query(
+              `UPDATE legio.pessoa SET cpf = :cpf
+               WHERE id = CAST(:pessoaId AS bigint)
+                 AND NULLIF(regexp_replace(COALESCE(cpf, ''), '[^0-9]', '', 'g'), '') IS NULL`,
+              { replacements: { cpf, pessoaId: candidata.id }, transaction }
+            );
+          }
+          pessoa = candidata;
           pessoaReutilizada = true;
         }
       }

@@ -108,6 +108,16 @@ export async function listar(
   }
 }
 
+/** Lista as únicas mães que o usuário pode escolher ao cadastrar filiais. */
+export async function listarSuperioresAutorizados(
+  req: AuthenticatedRequest, res: Response, next: NextFunction
+): Promise<void> {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await unidadeService.listarSuperioresAutorizados(exigirUsuarioId(req)));
+  } catch (error) { next(error); }
+}
+
 export async function listarTipos(
   _req: AuthenticatedRequest,
   res: Response,

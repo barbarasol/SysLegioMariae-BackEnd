@@ -2790,6 +2790,91 @@ export async function atualizarIgreja(
 /**
  * Lista somente unidades aprovadas/ativas para uso como unidade superior.
  */
+/**
+ * Somente PLATFORM_OWNER tem escopo global. ADMIN_UNIDADE pode indicar
+ * exclusivamente a unidade que administra como mãe direta; não herda
+ * autorização sobre filhas, netas ou outros conselhos da hierarquia.
+ */
+export async function listarSuperioresAutorizados(usuarioIdValor: unknown): Promise<{
+  platformOwner: boolean;
+  unidades: UnidadeResumo[];
+}> {
+  const usuarioId = normalizarId(usuarioIdValor, 'um usuário');
+  const [usuario] = await sequelize.query<{ ativo: boolean; owner: boolean }>(`
+    SELECT u.status = 'ATIVO' AS ativo,
+      EXISTS (
+        SELECT 1 FROM legio.usuario_perfil_global upg
+        JOIN legio.perfil_acesso pa ON pa.id = upg.perfil_id
+        WHERE upg.usuario_id = u.id AND pa.ativo = TRUE
+          AND pa.escopo = 'GLOBAL' AND pa.codigo = 'PLATFORM_OWNER'
+      ) AS owner
+    FROM legio.usuario u WHERE u.id = CAST(:usuarioId AS bigint)
+    LIMIT 1
+  `, { replacements: { usuarioId }, type: QueryTypes.SELECT });
+  if (!usuario?.ativo) throw new HttpError(403, 'Usuário não está ativo.');
+
+  const unidades = await sequelize.query<{
+    id: string; nome: string; nomeReduzido: string | null; tipo: string;
+    cidade: string | null; estadoRegiao: string | null; ufSigla: string | null;
+    subdivisaoLocalNome: string | null; unidadeSuperiorId: string | null;
+    statusAprovacao: string;
+  }>(`
+    SELECT ul.id::text, ul.nome, ul.nome_reduzido AS "nomeReduzido",
+      tu.codigo AS tipo, m.nome AS cidade, uf.nome AS "estadoRegiao",
+      uf.sigla AS "ufSigla", sl.nome AS "subdivisaoLocalNome",
+      ul.unidade_superior_id::text AS "unidadeSuperiorId",
+      ul.status_aprovacao AS "statusAprovacao"
+    FROM legio.unidade_legionaria ul
+    JOIN legio.tipo_unidade tu ON tu.id = ul.tipo_unidade_id
+    LEFT JOIN legio.municipio m ON m.id = ul.municipio_id
+    LEFT JOIN legio.uf uf ON uf.id = m.id_uf
+    LEFT JOIN legio.subdivisao_local sl ON sl.id = ul.subdivisao_local_id
+    WHERE ul.ativo = TRUE AND ul.status_aprovacao = 'APROVADA'
+      AND (:owner = TRUE OR EXISTS (
+        SELECT 1 FROM legio.usuario_unidade_perfil uup
+        JOIN legio.perfil_acesso pa ON pa.id = uup.perfil_id
+        WHERE uup.usuario_id = CAST(:usuarioId AS bigint)
+          AND uup.unidade_id = ul.id AND uup.ativo = TRUE
+          AND pa.ativo = TRUE AND pa.codigo = 'ADMIN_UNIDADE'
+      ))
+    ORDER BY tu.ordem_hierarquica NULLS LAST, ul.nome, ul.id
+  `, { replacements: { usuarioId, owner: usuario.owner }, type: QueryTypes.SELECT });
+  return { platformOwner: usuario.owner, unidades };
+}
+
+/** Revalidação em todas as operações de escrita; jamais confiar em IDs do cliente. */
+async function exigirSuperiorAutorizado(
+  usuarioId: string,
+  unidadeSuperiorId: string | null,
+  transaction: Transaction
+): Promise<void> {
+  const rows = await sequelize.query<{ ativo: boolean; owner: boolean; permitido: boolean }>(`
+    SELECT u.status = 'ATIVO' AS ativo,
+      EXISTS (
+        SELECT 1 FROM legio.usuario_perfil_global upg
+        JOIN legio.perfil_acesso pg ON pg.id = upg.perfil_id
+        WHERE upg.usuario_id = u.id AND pg.ativo = TRUE
+          AND pg.escopo = 'GLOBAL' AND pg.codigo = 'PLATFORM_OWNER'
+      ) AS owner,
+      EXISTS (
+        SELECT 1 FROM legio.usuario_unidade_perfil uup
+        JOIN legio.perfil_acesso pa ON pa.id = uup.perfil_id
+        JOIN legio.unidade_legionaria ul ON ul.id = uup.unidade_id
+        WHERE uup.usuario_id = u.id AND uup.ativo = TRUE AND pa.ativo = TRUE
+          AND pa.codigo = 'ADMIN_UNIDADE'
+          AND ul.ativo = TRUE AND ul.status_aprovacao = 'APROVADA'
+          AND ul.id = CAST(:superior AS bigint)
+      ) AS permitido
+    FROM legio.usuario u WHERE u.id = CAST(:usuarioId AS bigint)
+    LIMIT 1
+  `, { replacements: { usuarioId, superior: unidadeSuperiorId }, type: QueryTypes.SELECT, transaction });
+  const acesso = rows[0];
+  if (!acesso?.ativo || (!acesso.owner && !acesso.permitido)) {
+    throw new HttpError(403,
+      'A unidade superior deve ser uma unidade que você administra diretamente. Apenas PLATFORM_OWNER possui acesso global.');
+  }
+}
+
 export async function listar(
   tipoCodigo: string | null
 ): Promise<UnidadeResumo[]> {
@@ -2983,6 +3068,7 @@ export async function criar(
       unidadeSuperiorId,
       transaction
     );
+    await exigirSuperiorAutorizado(solicitanteUsuarioId, unidadeSuperiorId, transaction);
 
     const inseridas = await sequelize.query<UnidadeCriadaRow>(
       `
@@ -3509,6 +3595,15 @@ export async function atualizar(
     }
 
     await validarSuperior(tipo, unidadeSuperiorId, transaction);
+    // Evita que o usuário use edição para assumir ou transferir outra filial.
+    const [hierarquiaAnterior] = await sequelize.query<{ superiorId: string | null }>(`
+      SELECT unidade_superior_id::text AS "superiorId"
+      FROM legio.unidade_legionaria
+      WHERE id = CAST(:id AS bigint) FOR UPDATE
+    `, { replacements: { id }, type: QueryTypes.SELECT, transaction });
+    await exigirSuperiorAutorizado(usuarioId, hierarquiaAnterior?.superiorId ?? null, transaction);
+    await exigirSuperiorAutorizado(usuarioId, unidadeSuperiorId, transaction);
+
 
     const alteradas = await sequelize.query<UnidadeCriadaRow>(
       `

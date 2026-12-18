@@ -6,6 +6,7 @@ import {
   adicionarAcessoUnidade,
   aprovarSolicitacao,
   catalogosCadastro,
+  contarPendenciasCadastro,
   verificarCadastro,
   configuracaoTurnstile,
   localidadesCadastro,
@@ -49,6 +50,8 @@ router.post(
 
 // Todas as operações administrativas abaixo exigem PLATFORM_OWNER ou PLATFORM_ADMIN, além da autenticação.
 router.use(authMiddleware, exigirGestorUsuarios);
+
+router.get('/pendencias-cadastro/total', contarPendenciasCadastro);
 
 router.get(
   '/perfis-globais',

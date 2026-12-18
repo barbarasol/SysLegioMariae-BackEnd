@@ -4,6 +4,7 @@ import {
   criar,
   obterPorId,
   listarEstrutura,
+  listarSuperioresAutorizados,
   excluir,
   atualizar,
   criarIgreja,
@@ -48,6 +49,7 @@ router.get('/igrejas', listarIgrejas);
 router.post('/igrejas', criarIgreja);
 
 router.get('/estrutura', listarEstrutura);
+router.get('/superiores-autorizados', listarSuperioresAutorizados);
 router.get('/:id', obterPorId);
 router.put('/:id', atualizar);
 router.delete('/:id', excluir);

@@ -424,6 +424,18 @@ export async function removerAcessoUnidade(
   }
 }
 
+/** Endpoint administrativo para o aviso de pendências na Home. */
+export async function contarPendenciasCadastro(
+  req: AuthenticatedRequest, res: Response, next: NextFunction
+): Promise<void> {
+  try {
+    exigirAutenticacao(req);
+    const total = await usuarioService.contarSolicitacoesPendentes();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ total });
+  } catch (error) { next(error); }
+}
+
 export async function listar(
   req: AuthenticatedRequest,
   res: Response,
@@ -464,7 +476,8 @@ export async function listar(
         direcao:
           obterDirecaoOrdenacao(
             req.query.direcao
-          )
+          ),
+        somentePendentes: obterQueryString(req.query.pendentes) === '1'
       });
 
     res.status(200).json({

@@ -1,0 +1,484 @@
+[1mdiff --git a/src/controllers/unidade.controller.ts b/src/controllers/unidade.controller.ts[m
+[1mindex 8fe7c1e..5bfee23 100644[m
+[1m--- a/src/controllers/unidade.controller.ts[m
+[1m+++ b/src/controllers/unidade.controller.ts[m
+[36m@@ -108,6 +108,16 @@[m [mexport async function listar([m
+   }[m
+ }[m
+ [m
+[32m+[m[32m/** Lista as únicas mães que o usuário pode escolher ao cadastrar filiais. */[m
+[32m+[m[32mexport async function listarSuperioresAutorizados([m
+[32m+[m[32m  req: AuthenticatedRequest, res: Response, next: NextFunction[m
+[32m+[m[32m): Promise<void> {[m
+[32m+[m[32m  try {[m
+[32m+[m[32m    res.setHeader('Cache-Control', 'no-store');[m
+[32m+[m[32m    res.json(await unidadeService.listarSuperioresAutorizados(exigirUsuarioId(req)));[m
+[32m+[m[32m  } catch (error) { next(error); }[m
+[32m+[m[32m}[m
+[32m+[m
+ export async function listarTipos([m
+   _req: AuthenticatedRequest,[m
+   res: Response,[m
+[1mdiff --git a/src/controllers/usuario.controller.ts b/src/controllers/usuario.controller.ts[m
+[1mindex d3a590f..f488ae2 100644[m
+[1m--- a/src/controllers/usuario.controller.ts[m
+[1m+++ b/src/controllers/usuario.controller.ts[m
+[36m@@ -424,6 +424,18 @@[m [mexport async function removerAcessoUnidade([m
+   }[m
+ }[m
+ [m
+[32m+[m[32m/** Endpoint administrativo para o aviso de pendências na Home. */[m
+[32m+[m[32mexport async function contarPendenciasCadastro([m
+[32m+[m[32m  req: AuthenticatedRequest, res: Response, next: NextFunction[m
+[32m+[m[32m): Promise<void> {[m
+[32m+[m[32m  try {[m
+[32m+[m[32m    exigirAutenticacao(req);[m
+[32m+[m[32m    const total = await usuarioService.contarSolicitacoesPendentes();[m
+[32m+[m[32m    res.setHeader('Cache-Control', 'no-store');[m
+[32m+[m[32m    res.status(200).json({ total });[m
+[32m+[m[32m  } catch (error) { next(error); }[m
+[32m+[m[32m}[m
+[32m+[m
+ export async function listar([m
+   req: AuthenticatedRequest,[m
+   res: Response,[m
+[36m@@ -464,7 +476,8 @@[m [mexport async function listar([m
+         direcao:[m
+           obterDirecaoOrdenacao([m
+             req.query.direcao[m
+[31m-          )[m
+[32m+[m[32m          ),[m
+[32m+[m[32m        somentePendentes: obterQueryString(req.query.pendentes) === '1'[m
+       });[m
+ [m
+     res.status(200).json({[m
+[1mdiff --git a/src/routes/unidade.routes.ts b/src/routes/unidade.routes.ts[m
+[1mindex ca536f1..5cc3d42 100644[m
+[1m--- a/src/routes/unidade.routes.ts[m
+[1m+++ b/src/routes/unidade.routes.ts[m
+[36m@@ -4,6 +4,7 @@[m [mimport {[m
+   criar,[m
+   obterPorId,[m
+   listarEstrutura,[m
+[32m+[m[32m  listarSuperioresAutorizados,[m
+   excluir,[m
+   atualizar,[m
+   criarIgreja,[m
+[36m@@ -48,6 +49,7 @@[m [mrouter.get('/igrejas', listarIgrejas);[m
+ router.post('/igrejas', criarIgreja);[m
+ [m
+ router.get('/estrutura', listarEstrutura);[m
+[32m+[m[32mrouter.get('/superiores-autorizados', listarSuperioresAutorizados);[m
+ router.get('/:id', obterPorId);[m
+ router.put('/:id', atualizar);[m
+ router.delete('/:id', excluir);[m
+[1mdiff --git a/src/routes/usuario.routes.ts b/src/routes/usuario.routes.ts[m
+[1mindex 30d97fe..4d20b8e 100644[m
+[1m--- a/src/routes/usuario.routes.ts[m
+[1m+++ b/src/routes/usuario.routes.ts[m
+[36m@@ -6,6 +6,7 @@[m [mimport {[m
+   adicionarAcessoUnidade,[m
+   aprovarSolicitacao,[m
+   catalogosCadastro,[m
+[32m+[m[32m  contarPendenciasCadastro,[m
+   verificarCadastro,[m
+   configuracaoTurnstile,[m
+   localidadesCadastro,[m
+[36m@@ -50,6 +51,8 @@[m [mrouter.post([m
+ // Todas as operações administrativas abaixo exigem PLATFORM_OWNER ou PLATFORM_ADMIN, além da autenticação.[m
+ router.use(authMiddleware, exigirGestorUsuarios);[m
+ [m
+[32m+[m[32mrouter.get('/pendencias-cadastro/total', contarPendenciasCadastro);[m
+[32m+[m
+ router.get([m
+   '/perfis-globais',[m
+   authMiddleware,[m
+[1mdiff --git a/src/services/unidade.service.ts b/src/services/unidade.service.ts[m
+[1mindex 22fc7c3..ab8ea18 100644[m
+[1m--- a/src/services/unidade.service.ts[m
+[1m+++ b/src/services/unidade.service.ts[m
+[36m@@ -2790,6 +2790,91 @@[m [mexport async function atualizarIgreja([m
+ /**[m
+  * Lista somente unidades aprovadas/ativas para uso como unidade superior.[m
+  */[m
+[32m+[m[32m/**[m
+[32m+[m[32m * Somente PLATFORM_OWNER tem escopo global. ADMIN_UNIDADE pode indicar[m
+[32m+[m[32m * exclusivamente a unidade que administra como mãe direta; não herda[m
+[32m+[m[32m * autorização sobre filhas, netas ou outros conselhos da hierarquia.[m
+[32m+[m[32m */[m
+[32m+[m[32mexport async function listarSuperioresAutorizados(usuarioIdValor: unknown): Promise<{[m
+[32m+[m[32m  platformOwner: boolean;[m
+[32m+[m[32m  unidades: UnidadeResumo[];[m
+[32m+[m[32m}> {[m
+[32m+[m[32m  const usuarioId = normalizarId(usuarioIdValor, 'um usuário');[m
+[32m+[m[32m  const [usuario] = await sequelize.query<{ ativo: boolean; owner: boolean }>(`[m
+[32m+[m[32m    SELECT u.status = 'ATIVO' AS ativo,[m
+[32m+[m[32m      EXISTS ([m
+[32m+[m[32m        SELECT 1 FROM legio.usuario_perfil_global upg[m
+[32m+[m[32m        JOIN legio.perfil_acesso pa ON pa.id = upg.perfil_id[m
+[32m+[m[32m        WHERE upg.usuario_id = u.id AND pa.ativo = TRUE[m
+[32m+[m[32m          AND pa.escopo = 'GLOBAL' AND pa.codigo = 'PLATFORM_OWNER'[m
+[32m+[m[32m      ) AS owner[m
+[32m+[m[32m    FROM legio.usuario u WHERE u.id = CAST(:usuarioId AS bigint)[m
+[32m+[m[32m    LIMIT 1[m
+[32m+[m[32m  `, { replacements: { usuarioId }, type: QueryTypes.SELECT });[m
+[32m+[m[32m  if (!usuario?.ativo) throw new HttpError(403, 'Usuário não está ativo.');[m
+[32m+[m
+[32m+[m[32m  const unidades = await sequelize.query<{[m
+[32m+[m[32m    id: string; nome: string; nomeReduzido: string | null; tipo: string;[m
+[32m+[m[32m    cidade: string | null; estadoRegiao: string | null; ufSigla: string | null;[m
+[32m+[m[32m    subdivisaoLocalNome: string | null; unidadeSuperiorId: string | null;[m
+[32m+[m[32m    statusAprovacao: string;[m
+[32m+[m[32m  }>(`[m
+[32m+[m[32m    SELECT ul.id::text, ul.nome, ul.nome_reduzido AS "nomeReduzido",[m
+[32m+[m[32m      tu.codigo AS tipo, m.nome AS cidade, uf.nome AS "estadoRegiao",[m
+[32m+[m[32m      uf.sigla AS "ufSigla", sl.nome AS "subdivisaoLocalNome",[m
+[32m+[m[32m      ul.unidade_superior_id::text AS "unidadeSuperiorId",[m
+[32m+[m[32m      ul.status_aprovacao AS "statusAprovacao"[m
+[32m+[m[32m    FROM legio.unidade_legionaria ul[m
+[32m+[m[32m    JOIN legio.tipo_unidade tu ON tu.id = ul.tipo_unidade_id[m
+[32m+[m[32m    LEFT JOIN legio.municipio m ON m.id = ul.municipio_id[m
+[32m+[m[32m    LEFT JOIN legio.uf uf ON uf.id = m.id_uf[m
+[32m+[m[32m    LEFT JOIN legio.subdivisao_local sl ON sl.id = ul.subdivisao_local_id[m
+[32m+[m[32m    WHERE ul.ativo = TRUE AND ul.status_aprovacao = 'APROVADA'[m
+[32m+[m[32m      AND (:owner = TRUE OR EXISTS ([m
+[32m+[m[32m        SELECT 1 FROM legio.usuario_unidade_perfil uup[m
+[32m+[m[32m        JOIN legio.perfil_acesso pa ON pa.id = uup.perfil_id[m
+[32m+[m[32m        WHERE uup.usuario_id = CAST(:usuarioId AS bigint)[m
+[32m+[m[32m          AND uup.unidade_id = ul.id AND uup.ativo = TRUE[m
+[32m+[m[32m          AND pa.ativo = TRUE AND pa.codigo = 'ADMIN_UNIDADE'[m
+[32m+[m[32m      ))[m
+[32m+[m[32m    ORDER BY tu.ordem_hierarquica NULLS LAST, ul.nome, ul.id[m
+[32m+[m[32m  `, { replacements: { usuarioId, owner: usuario.owner }, type: QueryTypes.SELECT });[m
+[32m+[m[32m  return { platformOwner: usuario.owner, unidades };[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m/** Revalidação em todas as operações de escrita; jamais confiar em IDs do cliente. */[m
+[32m+[m[32masync function exigirSuperiorAutorizado([m
+[32m+[m[32m  usuarioId: string,[m
+[32m+[m[32m  unidadeSuperiorId: string | null,[m
+[32m+[m[32m  transaction: Transaction[m
+[32m+[m[32m): Promise<void> {[m
+[32m+[m[32m  const rows = await sequelize.query<{ ativo: boolean; owner: boolean; permitido: boolean }>(`[m
+[32m+[m[32m    SELECT u.status = 'ATIVO' AS ativo,[m
+[32m+[m[32m      EXISTS ([m
+[32m+[m[32m        SELECT 1 FROM legio.usuario_perfil_global upg[m
+[32m+[m[32m        JOIN legio.perfil_acesso pg ON pg.id = upg.perfil_id[m
+[32m+[m[32m        WHERE upg.usuario_id = u.id AND pg.ativo = TRUE[m
+[32m+[m[32m          AND pg.escopo = 'GLOBAL' AND pg.codigo = 'PLATFORM_OWNER'[m
+[32m+[m[32m      ) AS owner,[m
+[32m+[m[32m      EXISTS ([m
+[32m+[m[32m        SELECT 1 FROM legio.usuario_unidade_perfil uup[m
+[32m+[m[32m        JOIN legio.perfil_acesso pa ON pa.id = uup.perfil_id[m
+[32m+[m[32m        JOIN legio.unidade_legionaria ul ON ul.id = uup.unidade_id[m
+[32m+[m[32m        WHERE uup.usuario_id = u.id AND uup.ativo = TRUE AND pa.ativo = TRUE[m
+[32m+[m[32m          AND pa.codigo = 'ADMIN_UNIDADE'[m
+[32m+[m[32m          AND ul.ativo = TRUE AND ul.status_aprovacao = 'APROVADA'[m
+[32m+[m[32m          AND ul.id = CAST(:superior AS bigint)[m
+[32m+[m[32m      ) AS permitido[m
+[32m+[m[32m    FROM legio.usuario u WHERE u.id = CAST(:usuarioId AS bigint)[m
+[32m+[m[32m    LIMIT 1[m
+[32m+[m[32m  `, { replacements: { usuarioId, superior: unidadeSuperiorId }, type: QueryTypes.SELECT, transaction });[m
+[32m+[m[32m  const acesso = rows[0];[m
+[32m+[m[32m  if (!acesso?.ativo || (!acesso.owner && !acesso.permitido)) {[m
+[32m+[m[32m    throw new HttpError(403,[m
+[32m+[m[32m      'A unidade superior deve ser uma unidade que você administra diretamente. Apenas PLATFORM_OWNER possui acesso global.');[m
+[32m+[m[32m  }[m
+[32m+[m[32m}[m
+[32m+[m
+ export async function listar([m
+   tipoCodigo: string | null[m
+ ): Promise<UnidadeResumo[]> {[m
+[36m@@ -2983,6 +3068,7 @@[m [mexport async function criar([m
+       unidadeSuperiorId,[m
+       transaction[m
+     );[m
+[32m+[m[32m    await exigirSuperiorAutorizado(solicitanteUsuarioId, unidadeSuperiorId, transaction);[m
+ [m
+     const inseridas = await sequelize.query<UnidadeCriadaRow>([m
+       `[m
+[36m@@ -3509,6 +3595,15 @@[m [mexport async function atualizar([m
+     }[m
+ [m
+     await validarSuperior(tipo, unidadeSuperiorId, transaction);[m
+[32m+[m[32m    // Evita que o usuário use edição para assumir ou transferir outra filial.[m
+[32m+[m[32m    const [hierarquiaAnterior] = await sequelize.query<{ superiorId: string | null }>(`[m
+[32m+[m[32m      SELECT unidade_superior_id::text AS "superiorId"[m
+[32m+[m[32m      FROM legio.unidade_legionaria[m
+[32m+[m[32m      WHERE id = CAST(:id AS bigint) FOR UPDATE[m
+[32m+[m[32m    `, { replacements: { id }, type: QueryTypes.SELECT, transaction });[m
+[32m+[m[32m    await exigirSuperiorAutorizado(usuarioId, hierarquiaAnterior?.superiorId ?? null, transaction);[m
+[32m+[m[32m    await exigirSuperiorAutorizado(usuarioId, unidadeSuperiorId, transaction);[m
+[32m+[m
+ [m
+     const alteradas = await sequelize.query<UnidadeCriadaRow>([m
+       `[m
+[1mdiff --git a/src/services/usuario.service.ts b/src/services/usuario.service.ts[m
+[1mindex 94458a0..cf5a9ea 100644[m
+[1m--- a/src/services/usuario.service.ts[m
+[1m+++ b/src/services/usuario.service.ts[m
+[36m@@ -78,6 +78,7 @@[m [mexport type FiltrosListarUsuarios = {[m
+   email?: string;[m
+   ordenarPor?: 'nome' | 'cpf' | 'celular' | 'email';[m
+   direcao?: 'asc' | 'desc';[m
+[32m+[m[32m  somentePendentes?: boolean;[m
+ };[m
+ [m
+ export type UsuarioLista = {[m
+[36m@@ -117,6 +118,10 @@[m [mexport type UnidadeDisponivel = {[m
+   tipoCodigo: string;[m
+   tipoNome: string;[m
+   statusAprovacao: string;[m
+[32m+[m[32m  /** Localização física da unidade para distinguir nomes homônimos. */[m
+[32m+[m[32m  subdivisaoLocalNome: string | null;[m
+[32m+[m[32m  municipioNome: string | null;[m
+[32m+[m[32m  ufSigla: string | null;[m
+ };[m
+ [m
+ export type AcessoUnidade = {[m
+[36m@@ -971,6 +976,9 @@[m [mPromise<UnidadeDisponivel[]> {[m
+       tipo_codigo: string;[m
+       tipo_nome: string;[m
+       status_aprovacao: string;[m
+[32m+[m[32m      subdivisao_local_nome: string | null;[m
+[32m+[m[32m      municipio_nome: string | null;[m
+[32m+[m[32m      uf_sigla: string | null;[m
+     }>([m
+       `[m
+         SELECT[m
+[36m@@ -979,15 +987,29 @@[m [mPromise<UnidadeDisponivel[]> {[m
+           ul.nome_reduzido,[m
+           tu.codigo AS tipo_codigo,[m
+           tu.nome AS tipo_nome,[m
+[31m-          ul.status_aprovacao[m
+[32m+[m[32m          ul.status_aprovacao,[m
+[32m+[m[32m          sl.nome AS subdivisao_local_nome,[m
+[32m+[m[32m          m.nome AS municipio_nome,[m
+[32m+[m[32m          uf.sigla AS uf_sigla[m
+         FROM legio.unidade_legionaria ul[m
+         INNER JOIN legio.tipo_unidade tu[m
+           ON tu.id = ul.tipo_unidade_id[m
+[32m+[m[32m        LEFT JOIN legio.municipio m[m
+[32m+[m[32m          ON m.id = ul.municipio_id[m
+[32m+[m[32m        LEFT JOIN legio.uf uf[m
+[32m+[m[32m          ON uf.id = m.id_uf[m
+[32m+[m[32m        LEFT JOIN legio.subdivisao_local sl[m
+[32m+[m[32m          ON sl.id = ul.subdivisao_local_id[m
+[32m+[m[32m         AND sl.municipio_id = ul.municipio_id[m
+         WHERE ul.ativo = TRUE[m
+         ORDER BY[m
+           tu.ordem_hierarquica NULLS LAST,[m
+           tu.nome,[m
+[31m-          ul.nome[m
+[32m+[m[32m          ul.nome,[m
+[32m+[m[32m          uf.sigla NULLS LAST,[m
+[32m+[m[32m          m.nome NULLS LAST,[m
+[32m+[m[32m          sl.nome NULLS LAST,[m
+[32m+[m[32m          ul.id[m
+       `,[m
+       {[m
+         type:[m
+[36m@@ -1008,7 +1030,13 @@[m [mPromise<UnidadeDisponivel[]> {[m
+       tipoNome:[m
+         unidade.tipo_nome,[m
+       statusAprovacao:[m
+[31m-        unidade.status_aprovacao[m
+[32m+[m[32m        unidade.status_aprovacao,[m
+[32m+[m[32m      subdivisaoLocalNome:[m
+[32m+[m[32m        unidade.subdivisao_local_nome,[m
+[32m+[m[32m      municipioNome:[m
+[32m+[m[32m        unidade.municipio_nome,[m
+[32m+[m[32m      ufSigla:[m
+[32m+[m[32m        unidade.uf_sigla[m
+     })[m
+   );[m
+ }[m
+[36m@@ -1575,6 +1603,19 @@[m [mexport async function removerAcessoUnidade([m
+   );[m
+ }[m
+ [m
+[32m+[m[32m/** Quantidade de solicitações aguardando aprovação administrativa. */[m
+[32m+[m[32mexport async function contarSolicitacoesPendentes(): Promise<number> {[m
+[32m+[m[32m  const [resultado] = await sequelize.query<{ total: string }>([m
+[32m+[m[32m    `SELECT COUNT(*)::text AS total[m
+[32m+[m[32m       FROM legio.usuario_solicitacao_acesso sac[m
+[32m+[m[32m       INNER JOIN legio.usuario u ON u.id = sac.usuario_id[m
+[32m+[m[32m      WHERE sac.status = 'PENDENTE'[m
+[32m+[m[32m        AND u.status <> 'INATIVO'`,[m
+[32m+[m[32m    { type: QueryTypes.SELECT }[m
+[32m+[m[32m  );[m
+[32m+[m[32m  return Number(resultado?.total ?? 0);[m
+[32m+[m[32m}[m
+[32m+[m
+ export async function listar([m
+   filtros: FiltrosListarUsuarios = {}[m
+ ): Promise<UsuarioLista[]> {[m
+[36m@@ -1657,6 +1698,8 @@[m [mexport async function listar([m
+         WHERE[m
+           u.status <> 'INATIVO'[m
+ [m
+[32m+[m[32m          AND (:somentePendentes = FALSE OR sac.status = 'PENDENTE')[m
+[32m+[m
+           AND[m
+           ([m
+             :nome = ''[m
+[36m@@ -1708,6 +1751,7 @@[m [mexport async function listar([m
+       `,[m
+       {[m
+         replacements: {[m
+[32m+[m[32m          somentePendentes: filtros.somentePendentes === true,[m
+           nome,[m
+           cpf,[m
+           celular,[m
+[36m@@ -2186,8 +2230,27 @@[m [mfunction validarTelefoneCadastro(valor: unknown, brasil: boolean, obrigatorio: b[m
+   return e164;[m
+ }[m
+ [m
+[31m-/** Confere CPF e e-mail sem retornar dados da pessoa/conta. */[m
+[31m-export async function verificarCadastroExistente(input: { cpf?: unknown; email?: unknown }): Promise<{ disponivel: boolean }> {[m
+[32m+[m[32m/** Nome normalizado apenas para conferir a identidade declarada no cadastro.[m
+[32m+[m[32m * Essa conferência NÃO substitui a aprovação administrativa da solicitação.[m
+[32m+[m[32m */[m
+[32m+[m[32mfunction normalizarNomeVinculo(valor: unknown): string {[m
+[32m+[m[32m  return String(valor ?? '')[m
+[32m+[m[32m    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')[m
+[32m+[m[32m    .toLocaleUpperCase('pt-BR')[m
+[32m+[m[32m    .replace(/\s+/g, ' ').trim();[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m/**[m
+[32m+[m[32m * Verifica a disponibilidade da PRIMEIRA conta de login.[m
+[32m+[m[32m * Uma pessoa já cadastrada como oficial pode não ter legio.usuario.[m
+[32m+[m[32m * Caso o CPF ainda não exista no cadastro da pessoa, seu e-mail pode[m
+[32m+[m[32m * identificar uma candidatura de vínculo, validada novamente na criação.[m
+[32m+[m[32m * Não devolve dados pessoais nem permite o acesso por esta consulta.[m
+[32m+[m[32m */[m
+[32m+[m[32mexport async function verificarCadastroExistente([m
+[32m+[m[32m  input: { cpf?: unknown; email?: unknown },[m
+[32m+[m[32m  transaction?: Transaction[m
+[32m+[m[32m): Promise<{ disponivel: boolean }> {[m
+   const email = normalizarEmail(input.email);[m
+   const cpf = String(input.cpf ?? '').replace(/\D/g, '');[m
+   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {[m
+[36m@@ -2196,18 +2259,42 @@[m [mexport async function verificarCadastroExistente(input: { cpf?: unknown; email?:[m
+   if (cpf && !validarCpfCadastro(cpf)) {[m
+     throw new HttpError(400, 'CPF inválido.');[m
+   }[m
+[31m-  const resultados = await sequelize.query<{ existe: boolean }>([m
+[32m+[m
+[32m+[m[32m  const [resultado] = await sequelize.query<{ bloqueado: boolean }>([m
+     `SELECT ([m
+[31m-      EXISTS (SELECT 1 FROM legio.usuario u WHERE lower(u.email) = :email)[m
+[31m-      OR EXISTS (SELECT 1 FROM legio.pessoa p WHERE lower(COALESCE(p.email, '')) = :email)[m
+[32m+[m[32m      -- Um e-mail não pode ser utilizado por duas contas de login.[m
+[32m+[m[32m      EXISTS ([m
+[32m+[m[32m        SELECT 1 FROM legio.usuario u WHERE lower(trim(u.email)) = :email[m
+[32m+[m[32m      )[m
+[32m+[m[32m      -- O CPF não pode ser associado a um segundo usuário.[m
+[32m+[m[32m      OR (:cpf <> '' AND EXISTS ([m
+[32m+[m[32m        SELECT 1 FROM legio.usuario u[m
+[32m+[m[32m        JOIN legio.pessoa p ON p.id = u.pessoa_id[m
+[32m+[m[32m        WHERE regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') = :cpf[m
+[32m+[m[32m      ))[m
+[32m+[m[32m      -- CPF já registrado em pessoa com outro e-mail: revisão manual.[m
+       OR (:cpf <> '' AND EXISTS ([m
+         SELECT 1 FROM legio.pessoa p[m
+         WHERE regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') = :cpf[m
+[32m+[m[32m          AND lower(trim(COALESCE(p.email, ''))) NOT IN ('', :email)[m
+       ))[m
+[31m-    ) AS existe`,[m
+[31m-    { replacements: { cpf, email }, type: QueryTypes.SELECT }[m
+[32m+[m[32m      -- E-mail no cadastro de pessoa pode ser reutilizado somente[m
+[32m+[m[32m      -- se a pessoa estiver sem CPF ou com o mesmo CPF informado.[m
+[32m+[m[32m      OR EXISTS ([m
+[32m+[m[32m        SELECT 1 FROM legio.pessoa p[m
+[32m+[m[32m        WHERE lower(trim(COALESCE(p.email, ''))) = :email[m
+[32m+[m[32m          AND :cpf <> ''[m
+[32m+[m[32m          AND regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') NOT IN ('', :cpf)[m
+[32m+[m[32m      )[m
+[32m+[m[32m      -- Identidade ambígua: impedir associação automática.[m
+[32m+[m[32m      OR (SELECT COUNT(*) FROM legio.pessoa p[m
+[32m+[m[32m          WHERE lower(trim(COALESCE(p.email, ''))) = :email) > 1[m
+[32m+[m[32m      OR (:cpf <> '' AND (SELECT COUNT(*) FROM legio.pessoa p[m
+[32m+[m[32m          WHERE regexp_replace(COALESCE(p.cpf, ''), '[^0-9]', '', 'g') = :cpf) > 1)[m
+[32m+[m[32m    ) AS bloqueado`,[m
+[32m+[m[32m    { replacements: { cpf, email }, type: QueryTypes.SELECT, transaction }[m
+   );[m
+[31m-  return { disponivel: resultados[0]?.existe !== true };[m
+[32m+[m[32m  return { disponivel: resultado?.bloqueado !== true };[m
+ }[m
+ [m
+ export async function criar([m
+[36m@@ -2301,7 +2388,7 @@[m [mexport async function criar([m
+     async (transaction) => {[m
+ [m
+       // Revalidar no momento da gravação, mesmo que a verificação prévia tenha passado.[m
+[31m-      const disponibilidade = await verificarCadastroExistente({ cpf, email });[m
+[32m+[m[32m      const disponibilidade = await verificarCadastroExistente({ cpf, email }, transaction);[m
+       if (!disponibilidade.disponivel) {[m
+         throw new HttpError(409,[m
+           'Cadastro já existente. O CPF ou e-mail informado já consta em nosso sistema. Entre em contato com o suporte: syslegiomariae@gmail.com.');[m
+[36m@@ -2351,6 +2438,7 @@[m [mexport async function criar([m
+         id: string;[m
+         nome: string;[m
+         nome_preferido: string | null;[m
+[32m+[m[32m        cpf?: string | null;[m
+       };[m
+ [m
+       let pessoa: PessoaCadastroRow | undefined;[m
+[36m@@ -2422,6 +2510,55 @@[m [mexport async function criar([m
+         }[m
+       }[m
+ [m
+[32m+[m[32m      if (!pessoa) {[m
+[32m+[m[32m        // Oficial ou legionário previamente cadastrado apenas pelo e-mail.[m
+[32m+[m[32m        // Somente vincular quando houver UMA pessoa, sem login, com nome[m
+[32m+[m[32m        // correspondente e CPF ausente (ou igual ao informado).[m
+[32m+[m[32m        const pessoasComEmail = await sequelize.query<PessoaCadastroRow>([m
+[32m+[m[32m          `SELECT id::text, nome, nome_preferido, cpf[m
+[32m+[m[32m           FROM legio.pessoa[m
+[32m+[m[32m           WHERE lower(trim(COALESCE(email, ''))) = :email[m
+[32m+[m[32m           ORDER BY id LIMIT 2 FOR UPDATE`,[m
+[32m+[m[32m          { replacements: { email }, type: QueryTypes.SELECT, transaction }[m
+[32m+[m[32m        );[m
+[32m+[m[32m        if (pessoasComEmail.length > 1) {[m
+[32m+[m[32m          throw new HttpError(409,[m
+[32m+[m[32m            'Há mais de uma pessoa com esse e-mail. Solicite a regularização do cadastro.');[m
+[32m+[m[32m        }[m
+[32m+[m[32m        const candidata = pessoasComEmail[0];[m
+[32m+[m[32m        if (candidata) {[m
+[32m+[m[32m          const cpfExistente = String(candidata.cpf ?? '').replace(/\D/g, '');[m
+[32m+[m[32m          if (cpfExistente && cpfExistente !== (cpf ?? '')) {[m
+[32m+[m[32m            throw new HttpError(409,[m
+[32m+[m[32m              'O cadastro da pessoa possui CPF diferente. Solicite conferência administrativa.');[m
+[32m+[m[32m          }[m
+[32m+[m[32m          if (normalizarNomeVinculo(candidata.nome) !== normalizarNomeVinculo(nome)) {[m
+[32m+[m[32m            throw new HttpError(409,[m
+[32m+[m[32m              'Os dados da pessoa já cadastrada precisam ser conferidos pelo administrador.');[m
+[32m+[m[32m          }[m
+[32m+[m[32m          const usuariosDaPessoa = await sequelize.query<UsuarioExistenteRow>([m
+[32m+[m[32m            `SELECT id::text FROM legio.usuario[m
+[32m+[m[32m             WHERE pessoa_id = CAST(:pessoaId AS bigint) LIMIT 1`,[m
+[32m+[m[32m            { replacements: { pessoaId: candidata.id }, type: QueryTypes.SELECT, transaction }[m
+[32m+[m[32m          );[m
+[32m+[m[32m          if (usuariosDaPessoa.length) {[m
+[32m+[m[32m            throw new HttpError(409, 'Esta pessoa já possui conta de usuário.');[m
+[32m+[m[32m          }[m
+[32m+[m[32m          // O CPF informado fica vinculado à pessoa existente; a conta ainda[m
+[32m+[m[32m          // depende da aprovação administrativa e não recebe permissões.[m
+[32m+[m[32m          if (!cpfExistente && cpf) {[m
+[32m+[m[32m            await sequelize.query([m
+[32m+[m[32m              `UPDATE legio.pessoa SET cpf = :cpf[m
+[32m+[m[32m               WHERE id = CAST(:pessoaId AS bigint)[m
+[32m+[m[32m                 AND NULLIF(regexp_replace(COALESCE(cpf, ''), '[^0-9]', '', 'g'), '') IS NULL`,[m
+[32m+[m[32m              { replacements: { cpf, pessoaId: candidata.id }, transaction }[m
+[32m+[m[32m            );[m
+[32m+[m[32m          }[m
+[32m+[m[32m          pessoa = candidata;[m
+[32m+[m[32m          pessoaReutilizada = true;[m
+[32m+[m[32m        }[m
+[32m+[m[32m      }[m
+[32m+[m
+       if (!pessoa) {[m
+         // Pessoa nova: cria identidade civil somente se o CPF não[m
+         // localizar registro anterior. Não cria legio.membro.[m
