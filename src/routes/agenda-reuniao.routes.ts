@@ -1,0 +1,15 @@
+import { Router } from 'express';
+import { authMiddleware } from '../middlewares/auth.middleware.js';
+import * as controller from '../controllers/agenda-reuniao.controller.js';
+const router=Router();
+router.use(authMiddleware);
+router.get('/modelo',controller.modelo);
+router.get('/unidades',controller.unidades);
+router.get('/sugestao',controller.sugestao);
+router.get('/',controller.listar);
+router.post('/',controller.criar);
+router.get('/:id',controller.obter);
+router.put('/:id',controller.atualizar);
+router.post('/:id/duplicar',controller.duplicar);
+router.post('/:id/fechar',controller.fechar);
+export default router;
