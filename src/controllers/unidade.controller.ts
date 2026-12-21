@@ -108,16 +108,6 @@ export async function listar(
   }
 }
 
-/** Lista as únicas mães que o usuário pode escolher ao cadastrar filiais. */
-export async function listarSuperioresAutorizados(
-  req: AuthenticatedRequest, res: Response, next: NextFunction
-): Promise<void> {
-  try {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(await unidadeService.listarSuperioresAutorizados(exigirUsuarioId(req)));
-  } catch (error) { next(error); }
-}
-
 export async function listarTipos(
   _req: AuthenticatedRequest,
   res: Response,
@@ -353,10 +343,6 @@ export async function criarIgreja(
       telefone2,
       email,
       site,
-      distanciaConselho,
-      horasDistanciaConselho,
-      estruturaEclesiasticaId,
-      igrejaSuperiorId
     } = req.body ?? {};
 
     const igreja = await unidadeService.criarIgreja({
@@ -377,14 +363,25 @@ export async function criarIgreja(
       telefone2,
       email,
       site,
-      distanciaConselho,
-      horasDistanciaConselho,
-      estruturaEclesiasticaId,
-      igrejaSuperiorId,
       usuarioId
     });
 
     res.status(201).json(igreja);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Retorna apenas unidades superiores autorizadas ao usuário autenticado. */
+export async function listarSuperioresAutorizados(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const usuarioId = exigirUsuarioId(req);
+    const resultado = await unidadeService.listarSuperioresAutorizados(usuarioId);
+    res.json(resultado);
   } catch (error) {
     next(error);
   }

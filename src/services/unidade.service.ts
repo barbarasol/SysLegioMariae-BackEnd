@@ -102,12 +102,6 @@ type IgrejaRow = {
   telefone2?: string | null;
   email?: string | null;
   site?: string | null;
-  distancia_conselho?: string | number | null;
-  horas_distancia_conselho?: string | null;
-  // Valor opcional de uma unidade ativa, selecionada para a consulta.
-  distancia_unidade_conselho?: string | number | null;
-  horas_distancia_unidade_conselho?: string | null;
-  unidade_referencia_nome?: string | null;
   total_conselhos?: number;
   total_praesidia?: number;
   estrutura_eclesiastica_id?: string | null;
@@ -217,8 +211,6 @@ export type CriarIgrejaInput = {
   site?: string | null;
   usuarioId: string;
   cadastrarVinculoCepRa?: boolean;
-  distanciaConselho?: number | string | null;
-  horasDistanciaConselho?: string | null;
   estruturaEclesiasticaId?: string | null;
   estruturaEclesiasticaAdicionalId?: string | null;
   igrejaSuperiorId?: string | null;
@@ -320,6 +312,8 @@ export type UnidadeDetalhe = {
   horarioFimReuniao: string | null;
   fusoHorario: string | null;
   unidadeSuperiorId: string | null;
+  unidadeSuperiorTipoCodigo: string | null;
+  unidadeSuperiorNome: string | null;
   distanciaConselho: string | null;
   horasDistanciaConselho: string | null;
   observacao: string | null;
@@ -405,12 +399,6 @@ export type IgrejaOpcao = {
   site: string | null;
   totalConselhos?: number;
   totalPraesidia?: number;
-  distanciaConselho: number | null;
-  horasDistanciaConselho: string | null;
-  // Campos apenas de leitura; não substituem os atributos próprios da igreja.
-  distanciaConselhoConsulta?: number | null;
-  horasDistanciaConselhoConsulta?: string | null;
-  unidadeReferenciaConsulta?: string | null;
   estruturaEclesiasticaId?: string | null;
   estruturaEclesiasticaAdicionalId?: string | null;
   igrejaSuperiorId?: string | null;
@@ -2278,11 +2266,7 @@ export async function listarIgrejas(
         i.logradouro, i.numero_logradouro, i.complemento,
         i.bairro, i.celular, i.telefone, i.telefone2,
         i.email, i.site,
-        i.distancia_conselho, i.horas_distancia_conselho,
-        i.estrutura_eclesiastica_id::text, i.estrutura_eclesiastica_adicional_id::text, i.igreja_superior_id::text,
-        unidade_ref.distancia_conselho AS distancia_unidade_conselho,
-        unidade_ref.horas_distancia_conselho AS horas_distancia_unidade_conselho,
-        unidade_ref.nome AS unidade_referencia_nome
+        i.estrutura_eclesiastica_id::text, i.estrutura_eclesiastica_adicional_id::text, i.igreja_superior_id::text
       FROM legio.igreja i
       JOIN legio.municipio m ON m.id = i.id_municipio
       JOIN legio.uf u ON u.id = m.id_uf
@@ -2301,31 +2285,6 @@ export async function listarIgrejas(
         WHERE ul.ativo IS TRUE
         GROUP BY ul.igreja_id
       ) totais ON totais.igreja_id = i.id
-      -- Uma unidade ativa vinculada à igreja, independentemente do TIPO
-      -- (por exemplo, PRAESIDIUM, CURIA e outras categorias cadastradas).
-      -- Priorizar o registro que informa os DOIS campos; depois, o menor ID.
-      -- Os dados da unidade servem apenas à consulta/impressão: nunca são
-      -- gravados na tabela igreja durante a edição do cadastro.
-      LEFT JOIN LATERAL (
-        SELECT ul.nome, ul.distancia_conselho, ul.horas_distancia_conselho
-        FROM legio.unidade_legionaria ul
-        WHERE ul.igreja_id = i.id
-          AND ul.ativo IS TRUE
-          AND (
-            ul.distancia_conselho IS NOT NULL
-            OR NULLIF(BTRIM(ul.horas_distancia_conselho), '') IS NOT NULL
-          )
-        ORDER BY
-          CASE
-            WHEN ul.distancia_conselho IS NOT NULL
-             AND NULLIF(BTRIM(ul.horas_distancia_conselho), '') IS NOT NULL
-            THEN 0
-            WHEN ul.distancia_conselho IS NOT NULL THEN 1
-            ELSE 2
-          END,
-          ul.id
-        LIMIT 1
-      ) unidade_ref ON TRUE
       WHERE ${filtros.join(' AND ')}
       ORDER BY i.nome, m.nome, i.id
       LIMIT 5000
@@ -2355,17 +2314,6 @@ export async function listarIgrejas(
     bairro: item.bairro ?? null, celular: item.celular ?? null,
     telefone: item.telefone ?? null, telefone2: item.telefone2 ?? null,
     email: item.email ?? null, site: item.site ?? null,
-    // Os dados gravados na igreja continuam exclusivos para sua edição.
-    distanciaConselho: item.distancia_conselho == null ? null : Number(item.distancia_conselho),
-    horasDistanciaConselho: item.horas_distancia_conselho ?? null,
-    // A listagem usa a unidade como referência, com fallback na igreja
-    // apenas quando a informação não estiver cadastrada na unidade.
-    distanciaConselhoConsulta: item.distancia_unidade_conselho != null
-      ? Number(item.distancia_unidade_conselho)
-      : (item.distancia_conselho == null ? null : Number(item.distancia_conselho)),
-    horasDistanciaConselhoConsulta: item.horas_distancia_unidade_conselho?.trim()
-      || item.horas_distancia_conselho?.trim() || null,
-    unidadeReferenciaConsulta: item.unidade_referencia_nome ?? null,
     estruturaEclesiasticaId: item.estrutura_eclesiastica_id ?? null,
     estruturaEclesiasticaAdicionalId: item.estrutura_eclesiastica_adicional_id ?? null,
     igrejaSuperiorId: item.igreja_superior_id ?? null
@@ -2398,8 +2346,6 @@ export async function criarIgreja(
   const telefone2 = normalizarTextoOpcional(input.telefone2);
   const email = normalizarTextoOpcional(input.email);
   const site = normalizarTextoOpcional(input.site);
-  const distanciaConselho = normalizarDistanciaConselho(input.distanciaConselho);
-  const horasDistanciaConselho = normalizarHorasDistanciaConselho(input.horasDistanciaConselho);
   const estruturaEclesiasticaId = input.estruturaEclesiasticaId ? normalizarId(input.estruturaEclesiasticaId, "uma estrutura eclesiástica") : null;
   const estruturaEclesiasticaAdicionalId = input.estruturaEclesiasticaAdicionalId
     ? normalizarId(input.estruturaEclesiasticaAdicionalId, 'uma estrutura eclesiástica adicional') : null;
@@ -2443,8 +2389,6 @@ export async function criarIgreja(
           telefone2,
           email,
           site,
-          distancia_conselho,
-          horas_distancia_conselho,
           estrutura_eclesiastica_id, estrutura_eclesiastica_adicional_id, igreja_superior_id,
           id_municipio,
           subdivisao_local_id,
@@ -2466,8 +2410,6 @@ export async function criarIgreja(
           :telefone2,
           :email,
           :site,
-          CAST(:distanciaConselho AS numeric(9,2)),
-          :horasDistanciaConselho,
           CAST(:estruturaEclesiasticaId AS bigint), CAST(:estruturaEclesiasticaAdicionalId AS bigint), CAST(:igrejaSuperiorId AS bigint),
           CAST(:municipioId AS integer),
           CAST(:subdivisaoLocalId AS bigint),
@@ -2496,8 +2438,6 @@ export async function criarIgreja(
           telefone2,
           email,
           site,
-          distancia_conselho,
-          horas_distancia_conselho,
           estrutura_eclesiastica_id::text, estrutura_eclesiastica_adicional_id::text, igreja_superior_id::text
       `,
       {
@@ -2509,8 +2449,6 @@ export async function criarIgreja(
           telefone2,
           email,
           site,
-          distanciaConselho,
-          horasDistanciaConselho,
           estruturaEclesiasticaId, estruturaEclesiasticaAdicionalId, igrejaSuperiorId,
           municipioId,
           subdivisaoLocalId: endereco.subdivisaoLocalId,
@@ -2544,8 +2482,6 @@ export async function criarIgreja(
       telefone2: igreja.telefone2 ?? telefone2,
       email: igreja.email ?? email,
       site: igreja.site ?? site,
-      distanciaConselho: igreja.distancia_conselho == null ? null : Number(igreja.distancia_conselho),
-      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null,
       estruturaEclesiasticaId: igreja.estrutura_eclesiastica_id ?? null,
       estruturaEclesiasticaAdicionalId: igreja.estrutura_eclesiastica_adicional_id ?? null,
       igrejaSuperiorId: igreja.igreja_superior_id ?? null
@@ -2672,8 +2608,6 @@ export async function atualizarIgreja(
     bairro: maiusculo(input.bairro !== undefined ? input.bairro : endereco.bairro),
     codigoPostal: endereco.codigoPostal,
     subdivisaoLocalId: endereco.subdivisaoLocalId,
-    distanciaConselho: normalizarDistanciaConselho(input.distanciaConselho),
-    horasDistanciaConselho: normalizarHorasDistanciaConselho(input.horasDistanciaConselho),
     estruturaEclesiasticaId: input.estruturaEclesiasticaId ? normalizarId(input.estruturaEclesiasticaId, "uma estrutura eclesiástica") : null,
     estruturaEclesiasticaAdicionalId: input.estruturaEclesiasticaAdicionalId
       ? normalizarId(input.estruturaEclesiasticaAdicionalId, 'uma estrutura eclesiástica adicional') : null,
@@ -2745,8 +2679,6 @@ export async function atualizarIgreja(
         nome = :nome, padre = :padre,
         celular = :celular, telefone = :telefone, telefone2 = :telefone2,
         email = :email, site = :site,
-        distancia_conselho = CAST(:distanciaConselho AS numeric(9,2)),
-        horas_distancia_conselho = :horasDistanciaConselho,
         estrutura_eclesiastica_id = CAST(:estruturaEclesiasticaId AS bigint),
         estrutura_eclesiastica_adicional_id = CAST(:estruturaEclesiasticaAdicionalId AS bigint),
         igreja_superior_id = CAST(:igrejaSuperiorId AS bigint),
@@ -2759,7 +2691,6 @@ export async function atualizarIgreja(
       RETURNING id::text, nome, padre, status, subdivisao_local_id::text,
         codigo_postal, logradouro, numero_logradouro, complemento,
         bairro, celular, telefone, telefone2, email, site,
-        distancia_conselho, horas_distancia_conselho,
         estrutura_eclesiastica_id::text, estrutura_eclesiastica_adicional_id::text, igreja_superior_id::text
     `, {
       replacements: { igrejaId, municipioId, usuarioId, ...campos },
@@ -2778,8 +2709,6 @@ export async function atualizarIgreja(
       celular: igreja.celular ?? null, telefone: igreja.telefone ?? null,
       telefone2: igreja.telefone2 ?? null, email: igreja.email ?? null,
       site: igreja.site ?? null,
-      distanciaConselho: igreja.distancia_conselho == null ? null : Number(igreja.distancia_conselho),
-      horasDistanciaConselho: igreja.horas_distancia_conselho ?? null,
       estruturaEclesiasticaId: igreja.estrutura_eclesiastica_id ?? null,
       estruturaEclesiasticaAdicionalId: igreja.estrutura_eclesiastica_adicional_id ?? null,
       igrejaSuperiorId: igreja.igreja_superior_id ?? null
@@ -3090,8 +3019,6 @@ export async function criar(
           subdivisao_local_id,
           municipio_id,
           igreja_id,
-          distancia_conselho,
-          horas_distancia_conselho,
           data_constituicao,
           data_elevacao,
           dia_reuniao,
@@ -3334,6 +3261,8 @@ export async function obterPorId(
     horario_fim_reuniao: string | null;
     fuso_horario: string | null;
     unidade_superior_id: string | null;
+    unidade_superior_tipo_codigo: string | null;
+    unidade_superior_nome: string | null;
     distancia_conselho: string | null;
     horas_distancia_conselho: string | null;
     observacao: string | null;
@@ -3381,6 +3310,8 @@ export async function obterPorId(
         ul.horario_fim_reuniao::text,
         ul.fuso_horario,
         ul.unidade_superior_id::text,
+        tu_superior.codigo AS unidade_superior_tipo_codigo,
+        sup.nome AS unidade_superior_nome,
         ul.distancia_conselho::text,
         ul.horas_distancia_conselho,
         ul.observacao,
@@ -3389,6 +3320,10 @@ export async function obterPorId(
       FROM legio.unidade_legionaria ul
       JOIN legio.tipo_unidade tu
         ON tu.id = ul.tipo_unidade_id
+      LEFT JOIN legio.unidade_legionaria sup
+        ON sup.id = ul.unidade_superior_id
+      LEFT JOIN legio.tipo_unidade tu_superior
+        ON tu_superior.id = sup.tipo_unidade_id
       JOIN legio.municipio m
         ON m.id = ul.municipio_id
       JOIN legio.uf uf
@@ -3448,6 +3383,8 @@ export async function obterPorId(
     horarioFimReuniao: item.horario_fim_reuniao?.slice(0, 5) ?? null,
     fusoHorario: item.fuso_horario,
     unidadeSuperiorId: item.unidade_superior_id,
+    unidadeSuperiorTipoCodigo: item.unidade_superior_tipo_codigo,
+    unidadeSuperiorNome: item.unidade_superior_nome,
     distanciaConselho: item.distancia_conselho,
     horasDistanciaConselho: item.horas_distancia_conselho,
     observacao: item.observacao,

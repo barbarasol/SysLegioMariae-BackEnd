@@ -23,6 +23,7 @@ import tesourariaRoutes from './routes/tesouraria.routes.js';
 import frequenciaRoutes from './routes/frequencia.routes.js';
 import estruturaEclesiasticaRoutes from './routes/estrutura-eclesiastica.routes.js';
 import agendaReuniaoRoutes from './routes/agenda-reuniao.routes.js';
+import ataReuniaoRoutes from './routes/ata-reuniao.routes.js';
 
 
 dotenv.config();
@@ -100,6 +101,7 @@ app.use('/api/unidade-institucional', unidadeInstitucionalRouter);
 app.use('/api/mapa-mundial', mapaMundialRoutes);
 app.use('/api/tesouraria', tesourariaRoutes);
 app.use('/api/agendas-reuniao', agendaReuniaoRoutes);
+app.use('/api/atas-reuniao', ataReuniaoRoutes);
 
 app.use(
   '/api/frequencia', frequenciaRoutes

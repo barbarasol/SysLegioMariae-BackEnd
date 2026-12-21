@@ -56,11 +56,36 @@ const toTime = (v: unknown): string|null => {
   if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(s)) throw new HttpError(400,'Horário inválido.');
   return s;
 };
-type Permissao={podeLer:boolean;podeEditar:boolean;acessoDireto:boolean};
-/** O PLATFORM_OWNER possui acesso global; os demais perfis mantêm seu escopo por unidade. */
-async function permissao(usuarioId:string, unidadeId:string, tx?:Transaction): Promise<Permissao> {
-  const [p]=await sequelize.query<{direto:boolean;editar:boolean;ascendente:boolean;owner:boolean}>(`
-    WITH RECURSIVE minha_unidade AS (
+type Permissao = {podeLer:boolean;podeEditar:boolean;acessoDireto:boolean};
+
+/** Perfil global validado no banco, nunca a partir de informação fornecida pelo navegador. */
+async function ehPlatformOwner(usuarioId:string,tx?:Transaction):Promise<boolean> {
+  const [r]=await sequelize.query<{autorizado:boolean}>(`
+    SELECT EXISTS (
+      SELECT 1 FROM legio.usuario u
+      JOIN legio.usuario_perfil_global upg ON upg.usuario_id=u.id
+      JOIN legio.perfil_acesso pa ON pa.id=upg.perfil_id
+      WHERE u.id=CAST(:usuarioId AS bigint) AND u.status='ATIVO'
+        AND pa.ativo=TRUE AND pa.escopo='GLOBAL' AND pa.codigo='PLATFORM_OWNER'
+    ) AS autorizado
+  `,{replacements:{usuarioId},type:QueryTypes.SELECT,transaction:tx});
+  return r?.autorizado===true;
+}
+
+/** Verifica o vínculo somente quando o usuário não é proprietário da plataforma.
+ * Ancestrais são apenas leitura de agendas FECHADAS.
+ */
+async function permissao(usuarioId:string,unidadeId:string,tx?:Transaction):Promise<Permissao> {
+  if(await ehPlatformOwner(usuarioId,tx)) {
+    // Evita percorrer toda a árvore hierárquica para o PLATFORM_OWNER.
+    const [existe]=await sequelize.query<{ok:boolean}>(`
+      SELECT EXISTS(SELECT 1 FROM legio.unidade_legionaria
+       WHERE id=CAST(:unidadeId AS bigint) AND ativo=TRUE) AS ok
+    `,{replacements:{unidadeId},type:QueryTypes.SELECT,transaction:tx});
+    return {podeLer:existe?.ok===true,podeEditar:existe?.ok===true,acessoDireto:existe?.ok===true};
+  }
+  const [r]=await sequelize.query<{direto:boolean;editar:boolean;ascendente:boolean}>(`
+    WITH RECURSIVE diretas AS (
       SELECT DISTINCT up.unidade_id AS id
       FROM legio.usuario_unidade_perfil up
       JOIN legio.usuario u ON u.id=up.usuario_id AND u.status='ATIVO'
@@ -69,30 +94,25 @@ async function permissao(usuarioId:string, unidadeId:string, tx?:Transaction): P
       WHERE up.usuario_id=CAST(:usuarioId AS bigint) AND up.ativo=TRUE
     ), ascendentes AS (
       SELECT ul.id,ul.unidade_superior_id,ARRAY[ul.id]::bigint[] AS caminho
-      FROM legio.unidade_legionaria ul JOIN minha_unidade m ON m.id=ul.id
+      FROM legio.unidade_legionaria ul JOIN diretas d ON d.id=ul.id
       UNION ALL
-      SELECT sup.id,sup.unidade_superior_id,a.caminho || sup.id
-      FROM ascendentes a JOIN legio.unidade_legionaria sup ON sup.id=a.unidade_superior_id AND sup.ativo=TRUE
-      WHERE NOT (sup.id=ANY(a.caminho)) AND cardinality(a.caminho)<32
+      SELECT pai.id,pai.unidade_superior_id,a.caminho||pai.id
+      FROM ascendentes a
+      JOIN legio.unidade_legionaria pai ON pai.id=a.unidade_superior_id AND pai.ativo=TRUE
+      WHERE NOT pai.id=ANY(a.caminho) AND cardinality(a.caminho)<32
     )
     SELECT
-      EXISTS(SELECT 1 FROM legio.usuario u
-        JOIN legio.usuario_perfil_global upg ON upg.usuario_id=u.id
-        JOIN legio.perfil_acesso pg ON pg.id=upg.perfil_id
-        WHERE u.id=CAST(:usuarioId AS bigint) AND u.status='ATIVO'
-          AND pg.ativo=TRUE AND pg.escopo='GLOBAL' AND pg.codigo='PLATFORM_OWNER') AS owner,
-      EXISTS(SELECT 1 FROM minha_unidade WHERE id=CAST(:unidadeId AS bigint)) AS direto,
+      EXISTS(SELECT 1 FROM diretas WHERE id=CAST(:unidadeId AS bigint)) AS direto,
       EXISTS(SELECT 1 FROM ascendentes WHERE id=CAST(:unidadeId AS bigint)) AS ascendente,
       EXISTS(SELECT 1 FROM legio.usuario_unidade_perfil up
-         JOIN legio.usuario u ON u.id=up.usuario_id AND u.status='ATIVO'
-         JOIN legio.perfil_acesso pa ON pa.id=up.perfil_id AND pa.ativo=TRUE AND pa.escopo='UNIDADE'
-         JOIN legio.unidade_legionaria ul ON ul.id=up.unidade_id AND ul.ativo=TRUE
-         WHERE up.usuario_id=CAST(:usuarioId AS bigint) AND up.unidade_id=CAST(:unidadeId AS bigint)
-           AND up.ativo=TRUE AND pa.codigo IN ('ADMIN_UNIDADE','OPERADOR')) AS editar
+        JOIN legio.perfil_acesso pa ON pa.id=up.perfil_id AND pa.ativo=TRUE AND pa.escopo='UNIDADE'
+        WHERE up.usuario_id=CAST(:usuarioId AS bigint)
+          AND up.unidade_id=CAST(:unidadeId AS bigint)
+          AND up.ativo=TRUE AND pa.codigo IN ('ADMIN_UNIDADE','OPERADOR')) AS editar
   `,{replacements:{usuarioId,unidadeId},type:QueryTypes.SELECT,transaction:tx});
-  // Owner é tratado como acesso direto para consultar inclusive rascunhos.
-  return {podeLer:!!(p?.owner||p?.ascendente),podeEditar:!!(p?.owner||p?.editar),acessoDireto:!!(p?.owner||p?.direto)};
+  return {podeLer:r?.ascendente===true,podeEditar:r?.editar===true,acessoDireto:r?.direto===true};
 }
+
 async function gestor(usuarioId:string,unidadeId:string,tx?:Transaction){
   const p=await permissao(usuarioId,unidadeId,tx);
   if(!p.podeEditar)throw new HttpError(403,'Somente os administradores e operadores desta unidade podem alterar sua agenda.');
@@ -103,54 +123,79 @@ async function leitura(usuarioId:string,unidadeId:string,situacao:string,tx?:Tra
     throw new HttpError(403,'Agenda indisponível para esta unidade ou ainda não fechada.');
   return p;
 }
+
+/** Consulta rápida para Owner: lê diretamente unidade_legionaria, sem CTE recursiva.
+ * Outros usuários: apenas unidades vinculadas e conselhos superiores em leitura.
+ */
 export async function unidades(usuarioId:string) {
+  const owner=await ehPlatformOwner(usuarioId);
+  const projecao=`
+    SELECT ul.id::text AS id,ul.nome,tu.codigo AS tipo,tu.nome AS "tipoNome",
+      sl.nome AS "subdivisaoLocalNome",m.nome AS "municipioNome",uf.sigla AS "ufSigla",
+      ul.email AS "email",ul.site AS "site",
+      COALESCE(NULLIF(BTRIM(ul.cep), ''), NULLIF(BTRIM(i.codigo_postal), '')) AS "cep",
+      COALESCE(NULLIF(BTRIM(ul.logradouro), ''), NULLIF(BTRIM(i.logradouro), '')) AS "logradouro",
+      COALESCE(NULLIF(BTRIM(ul.numero_logradouro), ''), NULLIF(BTRIM(i.numero_logradouro), '')) AS "numeroLogradouro",
+      COALESCE(NULLIF(BTRIM(ul.complemento), ''), NULLIF(BTRIM(i.complemento), '')) AS "complemento",
+      COALESCE(NULLIF(BTRIM(ul.bairro), ''), NULLIF(BTRIM(i.bairro), '')) AS "bairro",`;
+  const joins=`
+    FROM legio.unidade_legionaria ul
+    JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id
+    LEFT JOIN legio.igreja i ON i.id=ul.igreja_id
+    LEFT JOIN legio.municipio m ON m.id=ul.municipio_id
+    LEFT JOIN legio.uf uf ON uf.id=m.id_uf
+    LEFT JOIN legio.subdivisao_local sl ON sl.id=ul.subdivisao_local_id
+      AND sl.municipio_id=ul.municipio_id`;
+  if(owner){
+    return sequelize.query<{
+      id:string;nome:string;tipo:string;tipoNome:string;subdivisaoLocalNome:string|null;
+      municipioNome:string|null;ufSigla:string|null;
+      email:string|null;site:string|null;cep:string|null;logradouro:string|null;
+      numeroLogradouro:string|null;complemento:string|null;bairro:string|null;
+      podeEditar:boolean;acessoDireto:boolean;
+    }>(`${projecao}
+      TRUE AS "podeEditar",TRUE AS "acessoDireto"
+      ${joins}
+      WHERE ul.ativo=TRUE
+      ORDER BY tu.ordem_hierarquica NULLS LAST,tu.nome,ul.nome,
+        uf.sigla NULLS LAST,m.nome NULLS LAST,sl.nome NULLS LAST,ul.id
+    `,{type:QueryTypes.SELECT});
+  }
   return sequelize.query<{
     id:string;nome:string;tipo:string;tipoNome:string;subdivisaoLocalNome:string|null;
-    municipioNome:string|null;ufSigla:string|null;podeEditar:boolean;acessoDireto:boolean;
+    municipioNome:string|null;ufSigla:string|null;
+      email:string|null;site:string|null;cep:string|null;logradouro:string|null;
+      numeroLogradouro:string|null;complemento:string|null;bairro:string|null;
+      podeEditar:boolean;acessoDireto:boolean;
   }>(`
-    WITH RECURSIVE owner_global AS (
-      SELECT EXISTS(
-        SELECT 1 FROM legio.usuario u
-        JOIN legio.usuario_perfil_global upg ON upg.usuario_id=u.id
-        JOIN legio.perfil_acesso pa ON pa.id=upg.perfil_id
-        WHERE u.id=CAST(:usuarioId AS bigint) AND u.status='ATIVO'
-          AND pa.ativo=TRUE AND pa.escopo='GLOBAL' AND pa.codigo='PLATFORM_OWNER'
-      ) AS permitido
-    ), diretas AS (
+    WITH RECURSIVE diretas AS (
       SELECT DISTINCT up.unidade_id AS id
       FROM legio.usuario_unidade_perfil up
       JOIN legio.usuario u ON u.id=up.usuario_id AND u.status='ATIVO'
       JOIN legio.perfil_acesso pa ON pa.id=up.perfil_id AND pa.escopo='UNIDADE' AND pa.ativo=TRUE
       JOIN legio.unidade_legionaria ul ON ul.id=up.unidade_id AND ul.ativo=TRUE
       WHERE up.usuario_id=CAST(:usuarioId AS bigint) AND up.ativo=TRUE
-    ), ancestrais AS (
+    ), ascendentes AS (
       SELECT ul.id,ul.unidade_superior_id,ARRAY[ul.id]::bigint[] AS caminho
       FROM legio.unidade_legionaria ul JOIN diretas d ON d.id=ul.id
       UNION ALL
       SELECT sup.id,sup.unidade_superior_id,a.caminho||sup.id
-      FROM ancestrais a JOIN legio.unidade_legionaria sup ON sup.id=a.unidade_superior_id AND sup.ativo=TRUE
-      WHERE NOT(sup.id=ANY(a.caminho)) AND cardinality(a.caminho)<32
+      FROM ascendentes a
+      JOIN legio.unidade_legionaria sup ON sup.id=a.unidade_superior_id AND sup.ativo=TRUE
+      WHERE NOT sup.id=ANY(a.caminho) AND cardinality(a.caminho)<32
     )
-    SELECT ul.id::text AS id,ul.nome,tu.codigo AS tipo,tu.nome AS "tipoNome",
-       sl.nome AS "subdivisaoLocalNome",m.nome AS "municipioNome",uf.sigla AS "ufSigla",
-       (o.permitido OR d.id IS NOT NULL) AS "acessoDireto",
-       (o.permitido OR EXISTS(
-         SELECT 1 FROM legio.usuario_unidade_perfil up
-         JOIN legio.perfil_acesso pa ON pa.id=up.perfil_id AND pa.ativo=TRUE AND pa.escopo='UNIDADE'
-         JOIN legio.usuario u ON u.id=up.usuario_id AND u.status='ATIVO'
-         WHERE up.usuario_id=CAST(:usuarioId AS bigint) AND up.unidade_id=ul.id
-           AND up.ativo=TRUE AND pa.codigo IN ('ADMIN_UNIDADE','OPERADOR')
-       )) AS "podeEditar"
-    FROM legio.unidade_legionaria ul
-    JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id
-    LEFT JOIN legio.municipio m ON m.id=ul.municipio_id
-    LEFT JOIN legio.uf uf ON uf.id=m.id_uf
-    LEFT JOIN legio.subdivisao_local sl ON sl.id=ul.subdivisao_local_id
-      AND sl.municipio_id=ul.municipio_id
-    CROSS JOIN owner_global o
-    LEFT JOIN (SELECT DISTINCT id FROM ancestrais) a ON a.id=ul.id
+    ${projecao}
+      (d.id IS NOT NULL) AS "acessoDireto",
+      EXISTS(SELECT 1 FROM legio.usuario_unidade_perfil up
+        JOIN legio.perfil_acesso pa ON pa.id=up.perfil_id
+          AND pa.ativo=TRUE AND pa.escopo='UNIDADE'
+        WHERE up.usuario_id=CAST(:usuarioId AS bigint)
+          AND up.unidade_id=ul.id AND up.ativo=TRUE
+          AND pa.codigo IN ('ADMIN_UNIDADE','OPERADOR')) AS "podeEditar"
+    ${joins}
+    JOIN (SELECT DISTINCT id FROM ascendentes) a ON a.id=ul.id
     LEFT JOIN diretas d ON d.id=ul.id
-    WHERE ul.ativo=TRUE AND (o.permitido OR a.id IS NOT NULL)
+    WHERE ul.ativo=TRUE
     ORDER BY (d.id IS NULL),tu.ordem_hierarquica NULLS LAST,tu.nome,ul.nome,
       uf.sigla NULLS LAST,m.nome NULLS LAST,sl.nome NULLS LAST,ul.id
   `,{replacements:{usuarioId},type:QueryTypes.SELECT});
@@ -277,7 +322,7 @@ function validarItens(itens:AgendaItemInput[]):AgendaItemInput[]{
 }
 async function salvarItens(agendaId:string, itens:AgendaItemInput[], usuarioId:string, tx:Transaction){
  const normalizados=validarItens(itens);
- await sequelize.query(`SET CONSTRAINTS uq_agenda_reuniao_item_ordem DEFERRED`,{transaction:tx});
+ await sequelize.query(`SET CONSTRAINTS legio.uq_agenda_reuniao_item_ordem DEFERRED`,{transaction:tx});
  // Reutiliza os identificadores dos itens existentes, preservando autoria de cadastro.
  const atuais=await getItens(agendaId,tx);
  const idsExistentes=new Set(atuais.map(i=>String(i.id)));
@@ -311,7 +356,12 @@ export async function modelos(usuarioId:string,idUnidade:string){
  if(!tipos[0])throw new HttpError(404,'Unidade não encontrada.');
  const pr=['PRAESIDIUM','VELITE','VELITES','PATRICIO','PATRICIOS'].includes(tipos[0].codigo.toUpperCase());
  const arr=pr?PR:CO;
- return arr.map((titulo,i)=>({secao:'PAUTA',titulo,conteudoHtml:'',obrigatorio:pr?[0,1,2,3,8,9,10,16].includes(i):false,exibirNumero:true,quebraPaginaAntes:false}));
+ const pauta = arr.map((titulo,i)=>({secao:'PAUTA' as const,titulo,conteudoHtml:'',obrigatorio:pr?[0,1,2,3,8,9,10,16].includes(i):false,exibirNumero:true,quebraPaginaAntes:false}));
+ // O verso é uma seção independente, não numerada, iniciada em nova página.
+ return [...pauta,{
+   secao:'ANEXO' as const, titulo:'RELATÓRIOS QUE SERÃO AVALIADOS',
+   conteudoHtml:'', obrigatorio:false, exibirNumero:false, quebraPaginaAntes:true
+ }];
 }
 export async function criar(usuarioId:string, input:AgendaPayload){
  const idUnidade=toId(input.idUnidade,'Unidade');const dataReuniao=toDate(input.dataReuniao);const horaReuniao=toTime(input.horaReuniao);
