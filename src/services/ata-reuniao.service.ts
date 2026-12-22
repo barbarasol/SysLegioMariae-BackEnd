@@ -79,26 +79,72 @@ function textoSeguro(valor:unknown):string{
    });
 }
 function plain(html:string):string{return html.replace(/<[^>]*>/g,' ').replace(/&nbsp;/g,' ').replace(/\s+/g,' ').trim();}
+/**
+ * Redação inicial a partir da pauta, inspirada na estrutura narrativa de atas.
+ * Não deduz nem inventa deliberações, aprovações, presenças ou discursos.
+ * Cada bloco é um único parágrafo; a impressão pode justificar o texto.
+ */
+function textoItem(i:Obj):{titulo:string;conteudo:string}{
+ const titulo=pegar(i,'titulo','titulo_item').replace(/\s+/g,' ').trim();
+ const conteudo=plain(pegar(i,'conteudo_html','conteudoHtml','conteudo'));
+ return {titulo,conteudo};
+}
+function termino(s:string):string{
+ const t=s.trim();return t?(/[.!?…]$/.test(t)?t:`${t}.`):'';
+}
+function formatarItemAta(i:Obj,indice:number):string{
+ const {titulo,conteudo}=textoItem(i);
+ if(!titulo&&!conteudo)return '';
+ const t=titulo.toLocaleUpperCase('pt-BR');
+ const assunto=titulo?`<strong>${escapar(titulo)}</strong>`:'o assunto previsto';
+ // Somente conectores de redação; fatos devem vir expressamente da agenda.
+ let abertura='';
+ if(/ORA[CÇ][OÕ]ES INICIAIS|TESSERA|TER[CÇ]O/.test(t))abertura=`A reunião teve como primeiro ponto ${assunto}`;
+ else if(/LEITURA ESPIRITUAL/.test(t))abertura=`Na sequência, tratou-se da ${assunto}`;
+ else if(/ATA ANTERIOR|LEITURA DA ATA/.test(t))abertura=`Em seguida, constou da pauta ${assunto}`;
+ else if(/ACOLHIDA|BOAS.VINDAS/.test(t))abertura=`Prosseguindo, passou-se à ${assunto}`;
+ else if(/NOVOS OFICIAIS|NOMEA[CÇ][OÕ]ES|RATIFICA[CÇ][OÕ]ES/.test(t))abertura=`No item ${assunto}, registrou-se o seguinte`;
+ else if(/CORRESPOND[EÊ]NCIAS/.test(t))abertura=`Quanto às ${assunto}, foi informado o seguinte`;
+ else if(/RELAT[OÓ]RIOS/.test(t))abertura=`Passando aos ${assunto}, constou da agenda`;
+ else if(/SOLENIDADES|EVENTOS/.test(t))abertura=`Dando continuidade, abordou-se o item ${assunto}`;
+ else if(/CATENA/.test(t))abertura=`Na sequência, a pauta contemplou ${assunto}`;
+ else if(/ALOCU[CÇ][AÃ]O/.test(t))abertura=`Em relação à ${assunto}, registrou-se`;
+ else if(/TESOURARIA/.test(t))abertura=`Passando ao ${assunto}, foram apresentados os seguintes dados`;
+ else if(/ORIENTA[CÇ][OÕ]ES|SUGEST[OÕ]ES|TRABALHOS/.test(t))abertura=`Em ${assunto}, constou`;
+ else if(/BOLETIM|CONCILIUM/.test(t))abertura=`Na sequência, foi tratado o ${assunto}`;
+ else if(/ASSUNTOS DIVERSOS/.test(t))abertura=`Em ${assunto}, foram relacionados os seguintes pontos`;
+ else if(/PR[OÓ]XIMAS REUNI[OÕ]ES/.test(t))abertura=`Quanto às ${assunto}, constou`;
+ else if(/ORA[CÇ][OÕ]ES FINAIS/.test(t))abertura=`Por fim, a pauta contemplou ${assunto}`;
+ else abertura=`${indice%3===0?'Prosseguindo':indice%3===1?'Em seguida':'Dando continuidade'}, tratou-se de ${assunto}`;
+ // Adapta o texto original sem afirmar resultado de votação que não consta da agenda.
+ if(conteudo){
+  const separador=/seguinte$|constou$|dados$|pontos$/.test(abertura)?': ':'. ';
+  return `<p>${abertura}${separador}${escapar(termino(conteudo))}</p>`;
+ }
+ return `<p>${termino(abertura)}</p>`;
+}
+function nomeDataPorExtenso(iso:string):string{
+ const partes=iso.split('-').map(Number);
+ const d=partes[2],m=partes[1],a=partes[0];
+ const meses=['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+ return `${d} de ${meses[m-1]??'mês não informado'} de ${a}`;
+}
 function padraoCabecalho(origem:Awaited<ReturnType<typeof origemAgenda>>,nome:string):string{
- const dataBr=origem.dataReuniao.split('-').reverse().join('/');
- const abertura=origem.itens.filter(i=>pegar(i,'secao').toUpperCase()!=='ANEXO');
- const ponto=abertura.findIndex(i=>/CHAMADA|FREQU[EÊ]NCIA/i.test(pegar(i,'titulo','titulo_item')));
- const iniciais=ponto>=0?abertura.slice(0,ponto):abertura.slice(0,Math.min(abertura.length,5));
- const lista=iniciais.map(i=>{
-   const titulo=pegar(i,'titulo','titulo_item');const descricao=plain(pegar(i,'conteudo_html','conteudoHtml','conteudo'));
-   return `<p><strong>${escapar(titulo)}.</strong>${descricao?' '+escapar(descricao):''} [Revisar o ocorrido na reunião.]</p>`;
- }).join('');
- return `<p>Aos ${escapar(dataBr)}, às ${escapar(origem.hora.slice(0,5))}, reuniu-se a unidade ${escapar(nome)}. [Confirmar local, presentes e abertura.]</p>${lista}<p>Em seguida, procedeu-se à chamada dos oficiais e representantes, registrada no quadro a seguir.</p>`;
+ const pauta=origem.itens.filter(i=>pegar(i,'secao').toUpperCase()!=='ANEXO');
+ const ponto=pauta.findIndex(i=>/CHAMADA|FREQU[EÊ]NCIA/i.test(pegar(i,'titulo','titulo_item')));
+ const limite=ponto>=0?ponto:Math.min(pauta.length,5);
+ const iniciais=pauta.slice(0,limite);
+ const h=origem.hora?.slice(0,5);
+ const abertura=`Aos ${escapar(nomeDataPorExtenso(origem.dataReuniao))}${h?`, às ${escapar(h.replace(':','h'))}`:''}, reuniu-se a ${escapar(nome)}.`;
+ const textos=iniciais.map((i,n)=>formatarItemAta(i,n)).filter(Boolean);
+ return `<p>${abertura}</p>${textos.join('')}<p>Na sequência, passou-se à chamada dos oficiais e representantes, conforme o quadro de frequência.</p>`;
 }
 function padraoFim(origem:Awaited<ReturnType<typeof origemAgenda>>):string{
  const pauta=origem.itens.filter(i=>pegar(i,'secao').toUpperCase()!=='ANEXO');
  const ponto=pauta.findIndex(i=>/CHAMADA|FREQU[EÊ]NCIA/i.test(pegar(i,'titulo','titulo_item')));
  const itens=pauta.slice(ponto>=0?ponto+1:Math.min(pauta.length,5));
- const textos=itens.map(i=>{
-   const titulo=pegar(i,'titulo','titulo_item');const descricao=plain(pegar(i,'conteudo_html','conteudoHtml','conteudo'));
-   return `<p><strong>${escapar(titulo)}.</strong>${descricao?' '+escapar(descricao):''} [Registrar o que efetivamente ocorreu e as deliberações.]</p>`;
- }).join('');
- return `${textos}<p>Às [informar horário], encerraram-se os trabalhos, sendo lavrada a presente ata, que, após leitura e aprovação, será assinada na forma regulamentar.</p>`;
+ const textos=itens.map((i,n)=>formatarItemAta(i,n)).filter(Boolean);
+ return `${textos.join('')}<p>Não havendo outros assuntos a tratar, foi encerrada a reunião, da qual foi lavrada a presente ata, que será submetida à leitura e aprovação.</p>`;
 }
 const nomeUnidade=async(u:string):Promise<string>=>{const r=await sql<{nome:string;tipo:string}>(`SELECT ul.nome,tu.nome AS tipo FROM legio.unidade_legionaria ul JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id WHERE ul.id=CAST(:u AS bigint)`,{u});return r[0]?`${r[0].tipo} ${r[0].nome}`:'Unidade';};
 
@@ -192,4 +238,31 @@ export async function salvarAta(usuario:string,ataId:string,body:{textoCabecalho
  if(!linhas.length)throw new HttpError(409,'Conflito de versão. Recarregue a ata.');
  return obterAta(usuario,ataId);
  }catch(e){const err=e as {parent?:{code?:string}};if(err.parent?.code==='23505')throw new HttpError(409,'O número informado já pertence a outra ata dessa unidade.');throw e;}
+}
+
+/**
+ * Sobrescreve SOMENTE os textos da ata com base na agenda vinculada.
+ * O usuário confirma previamente; controle de versão impede sobrescrever
+ * alterações de outra sessão. Não altera chamada, horário, número ou status.
+ */
+export async function sobreporTextosDaAgenda(usuario:string,ataId:string,versao:unknown):Promise<AtaDetalhe>{
+ const ata=await obterAta(usuario,ataId);
+ await autorizar(usuario,ata.unidadeId,true);
+ if(ata.situacao!=='RASCUNHO')throw new HttpError(409,'Somente rascunhos podem ser sobrepostos.');
+ if(!Number.isSafeInteger(versao)||Number(versao)!==ata.versao)
+  throw new HttpError(409,'Esta ata foi alterada por outro usuário. Recarregue antes de copiar a agenda.');
+ const origem=await origemAgenda(ata.agendaId);
+ if(origem.unidadeId!==ata.unidadeId||origem.dataReuniao!==ata.dataReuniao)
+  throw new HttpError(409,'A agenda vinculada não corresponde à unidade e à data da ata.');
+ const nome=await nomeUnidade(ata.unidadeId);
+ const cab=textoSeguro(padraoCabecalho(origem,nome));
+ const fim=textoSeguro(padraoFim(origem));
+ const linhas=await sql<{id:string}>(`
+ UPDATE legio.ata_reuniao
+ SET texto_cabecalho=:cab,texto_fim=:fim,usuario_alteracao_id=CAST(:u AS bigint),
+     update_at=CURRENT_TIMESTAMP,versao=versao+1
+ WHERE id=CAST(:id AS bigint) AND versao=:versao AND situacao='RASCUNHO'
+ RETURNING id::text AS id`,{cab,fim,u:usuario,id:ataId,versao});
+ if(!linhas.length)throw new HttpError(409,'Ata alterada por outro usuário. Recarregue.');
+ return obterAta(usuario,ataId);
 }

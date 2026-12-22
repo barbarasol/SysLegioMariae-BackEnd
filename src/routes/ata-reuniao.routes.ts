@@ -1,5 +1,5 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
-import { criarRascunho, listarAtas, obterAta, salvarAta } from '../services/ata-reuniao.service.js';
+import { criarRascunho, listarAtas, obterAta, salvarAta, sobreporTextosDaAgenda } from '../services/ata-reuniao.service.js';
 import { HttpError } from '../utils/http-error.js';
 import { authMiddleware, type AuthenticatedRequest } from '../middlewares/auth.middleware.js';
 
@@ -19,6 +19,7 @@ export function criarAtaReuniaoRouter(obterUsuarioId:(req:Request)=>string|null|
  };
  router.get('/',envolver((req,u)=>listarAtas(u,String(req.query.unidadeId??''))));
  router.get('/:id',envolver((req,u)=>obterAta(u,String(req.params.id))));
+ router.post('/:id/sobrepor-agenda',envolver((req,u)=>sobreporTextosDaAgenda(u,String(req.params.id),req.body?.versao)));
  router.post('/gerar',envolver((req,u)=>criarRascunho(u,String(req.body?.agendaId??''),req.body?.numeroAta)));
  router.put('/:id',envolver((req,u)=>salvarAta(u,String(req.params.id),req.body??{})));
  return router;
