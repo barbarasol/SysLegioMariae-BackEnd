@@ -386,10 +386,9 @@ function reunirMembros(atuais: MembroDaData[], salvos: MembroBanco[], itensAntig
     const anterior=legado.get(m.membroId);
     todos.set(m.membroId,{
       ...m,
-      // Valor inicial somente para uma pessoa ainda sem resposta registrada.
-      // Se a situacao salva for NULL, respeita-se o branco explicitamente informado.
-      situacao: anterior ? anterior.situacao :
-        (m.cargoCodigo === 'DIRETOR_ESPIRITUAL' ? 'J' : null),
+      // Novas chamadas iniciam sem situação, inclusive Diretor Espiritual.
+      // Preserva qualquer valor previamente salvo, inclusive NULL.
+      situacao: anterior ? anterior.situacao : null,
       observacao:anterior?.observacao??''
     });
   }
@@ -494,10 +493,9 @@ export async function consultarChamada(usuarioId: string, unidadeIdValor: unknow
           cargoId, cargoCodigo: c.codigo, cargoNome: c.nome, cargoBreve: c.breve,
           membroId: gravado ? gravado.membroId : (oficial?.membroId ?? null),
           nomeOficial: gravado ? gravado.nomeOficial : (oficial?.nome ?? null),
-          // J e sugerido para Diretores Espirituais novos.
-          // Uma resposta ja gravada, inclusive NULL, nunca e sobrescrita.
-          situacao: gravado ? gravado.situacao :
-            (c.codigo === 'DIRETOR_ESPIRITUAL' ? 'J' : null),
+          // Novas chamadas iniciam em branco para todos os cargos.
+          // Respostas anteriores, inclusive NULL, permanecem inalteradas.
+          situacao: gravado ? gravado.situacao : null,
           observacao: gravado?.observacao ?? ''
         };
       })

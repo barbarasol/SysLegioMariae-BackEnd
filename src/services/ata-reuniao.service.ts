@@ -9,7 +9,7 @@ import { HttpError } from '../utils/http-error.js';
 export type AtaSituacao = 'RASCUNHO' | 'CONCLUIDA';
 export type AtaResumo = {id:string; unidadeId:string; agendaId:string; numeroAta:number; dataReuniao:string; horaInicio:string|null; horaFim:string|null; situacao:AtaSituacao; versao:number};
 export type LinhaChamada = {unidadeId:string; unidadeNome:string; unidadeTipo:string; localizacao:string; cargos:Array<{codigo:string; sigla:string; situacao:string|null}>};
-export type ChamadaAta = {id:string|null; situacao:string|null; cabecalho:string; linhas:LinhaChamada[]; totalMarcacoes:number; aviso:string|null};
+export type ChamadaAta = {id:string|null; situacao:string|null; cabecalho:string; linhas:LinhaChamada[]; totalMarcacoes:number; totalPresencas:number; totalJustificadas:number; totalFaltas:number; totalVagos:number; totalNaoInformados:number; aviso:string|null};
 export type AtaDetalhe = AtaResumo & {textoCabecalho:string; textoFim:string; chamada:ChamadaAta; chamadaHtmlFechamento:string|null; podeEditar:boolean; createdAt:string; updateAt:string};
 
 type Obj = Record<string,unknown>;
@@ -92,7 +92,7 @@ function textoItem(i:Obj):{titulo:string;conteudo:string}{
 function termino(s:string):string{
  const t=s.trim();return t?(/[.!?…]$/.test(t)?t:`${t}.`):'';
 }
-function formatarItemAta(i:Obj,indice:number):string{
+function formatarItemAta(i:Obj,indice:number,numeroAta?:number):string{
  const {titulo,conteudo}=textoItem(i);
  if(!titulo&&!conteudo)return '';
  const t=titulo.toLocaleUpperCase('pt-BR');
@@ -101,8 +101,15 @@ function formatarItemAta(i:Obj,indice:number):string{
  let abertura='';
  if(/ORA[CÇ][OÕ]ES INICIAIS|TESSERA|TER[CÇ]O/.test(t))abertura=`A reunião teve como primeiro ponto ${assunto}`;
  else if(/LEITURA ESPIRITUAL/.test(t))abertura=`Na sequência, tratou-se da ${assunto}`;
- else if(/ATA ANTERIOR|LEITURA DA ATA/.test(t))abertura=`Em seguida, constou da pauta ${assunto}`;
- else if(/ACOLHIDA|BOAS.VINDAS/.test(t))abertura=`Prosseguindo, passou-se à ${assunto}`;
+ else if(/ATA ANTERIOR|LEITURA DA ATA|LEITURA DE ATA|LEITURA E APROVA[CÇ][AÃ]O DA ATA/.test(t)){
+  // Numero anterior sugerido, a redacao permanece editavel pelo secretario.
+  const anterior=numeroAta!=null&&numeroAta>1?inteiroPorExtenso(numeroAta-1):null;
+  return `<p>Em seguida foi lida a <strong>ATA</strong>${anterior?` de número ${anterior}`:''}, aprovada pela assembleia e assinada pelo irmão presidente.</p>`;
+ }
+ else if(/ACOLHIDA|BOAS.VINDAS/.test(t)){
+  const detalhe=conteudo?` ${escapar(termino(conteudo))}`:'';
+  return `<p>Prosseguindo, o irmão presidente fez a <strong>ACOLHIDA AOS CONVIDADOS/NOVOS OFICIAIS</strong> presentes.${detalhe}</p>`;
+ }
  else if(/NOVOS OFICIAIS|NOMEA[CÇ][OÕ]ES|RATIFICA[CÇ][OÕ]ES/.test(t))abertura=`No item ${assunto}, registrou-se o seguinte`;
  else if(/CORRESPOND[EÊ]NCIAS/.test(t))abertura=`Quanto às ${assunto}, foi informado o seguinte`;
  else if(/RELAT[OÓ]RIOS/.test(t))abertura=`Passando aos ${assunto}, constou da agenda`;
@@ -123,30 +130,117 @@ function formatarItemAta(i:Obj,indice:number):string{
  }
  return `<p>${termino(abertura)}</p>`;
 }
-function nomeDataPorExtenso(iso:string):string{
- const partes=iso.split('-').map(Number);
- const d=partes[2],m=partes[1],a=partes[0];
- const meses=['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
- return `${d} de ${meses[m-1]??'mês não informado'} de ${a}`;
+/** Números por extenso na abertura, sem depender do idioma do servidor. */
+function inteiroPorExtenso(valor:number):string{
+ const unidades=['zero','um','dois','três','quatro','cinco','seis','sete','oito','nove','dez','onze','doze','treze','quatorze','quinze','dezesseis','dezessete','dezoito','dezenove'];
+ const dezenas=['','','vinte','trinta','quarenta','cinquenta','sessenta','setenta','oitenta','noventa'];
+ const centenas=['','cento','duzentos','trezentos','quatrocentos','quinhentos','seiscentos','setecentos','oitocentos','novecentos'];
+ if(valor<20)return unidades[valor]??String(valor);
+ if(valor<100)return dezenas[Math.floor(valor/10)]+(valor%10?' e '+inteiroPorExtenso(valor%10):'');
+ if(valor===100)return 'cem';
+ if(valor<1000)return centenas[Math.floor(valor/100)]+(valor%100?' e '+inteiroPorExtenso(valor%100):'');
+ if(valor<2000)return 'mil'+(valor%1000?' '+inteiroPorExtenso(valor%1000):'');
+ if(valor<10000){const resto=valor%1000;return inteiroPorExtenso(Math.floor(valor/1000))+' mil'+(resto?(resto<100?' e ':' ')+inteiroPorExtenso(resto):'');}
+ return String(valor);
 }
-function padraoCabecalho(origem:Awaited<ReturnType<typeof origemAgenda>>,nome:string):string{
+function nomeDataPorExtenso(iso:string):string{
+ const [ano,mes,dia]=iso.split('-').map(Number);
+ const meses=['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+ return `${inteiroPorExtenso(dia)} dias do mês de ${meses[mes-1]??'mês não informado'} do ano de ${inteiroPorExtenso(ano)}`;
+}
+function horaPorExtenso(hora:string):string{
+ const [horas,minutos]=hora.slice(0,5).split(':').map(Number);
+ if(!Number.isInteger(horas)||!Number.isInteger(minutos))return '';
+ const unidade=horas===1?'hora':'horas';
+ return `${horas===0?'zero':inteiroPorExtenso(horas)} ${unidade}${minutos?` e ${inteiroPorExtenso(minutos)} ${minutos===1?'minuto':'minutos'}`:''}`;
+}
+/** Local cadastrado na própria unidade ou na Igreja/Paróquia/Sede vinculada. */
+type LocalDaAta={nomeUnidade:string;nomeLocal:string;endereco:string;tipoCodigo:string};
+async function buscarLocalDaAta(unidadeId:string):Promise<LocalDaAta>{
+ const linhas=await sql<{
+  unidadeNome:string;tipoNome:string;tipoCodigo:string;localNome:string|null;
+  logradouro:string|null;numero:string|null;complemento:string|null;bairro:string|null;
+  ra:string|null;municipio:string|null;ufNome:string|null;ufSigla:string|null;
+  igrejaLogradouro:string|null;igrejaNumero:string|null;igrejaComplemento:string|null;igrejaBairro:string|null;
+  igrejaRa:string|null;
+ }>(`
+ SELECT ul.nome AS "unidadeNome",tu.nome AS "tipoNome",tu.codigo AS "tipoCodigo",i.nome AS "localNome",
+        ul.logradouro,ul.numero_logradouro AS numero,ul.complemento,ul.bairro,
+        sl.nome AS ra,m.nome AS municipio,uf.nome AS "ufNome",uf.sigla AS "ufSigla",
+        i.logradouro AS "igrejaLogradouro",i.numero_logradouro AS "igrejaNumero",
+        i.complemento AS "igrejaComplemento",i.bairro AS "igrejaBairro",
+        sl_igreja.nome AS "igrejaRa"
+ FROM legio.unidade_legionaria ul
+ JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id
+ LEFT JOIN legio.igreja i ON i.id=ul.igreja_id
+ LEFT JOIN legio.municipio m ON m.id=ul.municipio_id
+ LEFT JOIN legio.uf uf ON uf.id=m.id_uf
+ LEFT JOIN legio.subdivisao_local sl ON sl.id=ul.subdivisao_local_id
+ LEFT JOIN legio.subdivisao_local sl_igreja ON sl_igreja.id=i.subdivisao_local_id
+ WHERE ul.id=CAST(:u AS bigint) LIMIT 1`,{u:unidadeId});
+ const l=linhas[0];if(!l)throw new HttpError(404,'Unidade da ata não encontrada.');
+ const limpar=(s:string|null|undefined):string=>(s??'').trim();
+ // Endereço próprio prevalece. Se ausente, consulta os dados da Igreja vinculada.
+ const proprio=Boolean(limpar(l.logradouro));
+ const logradouro=limpar(proprio?l.logradouro:l.igrejaLogradouro);
+ const numero=limpar(proprio?l.numero:l.igrejaNumero);
+ const complemento=limpar(proprio?l.complemento:l.igrejaComplemento);
+ const bairro=limpar(proprio?l.bairro:l.igrejaBairro);
+ const ra=limpar(proprio?l.ra:(l.igrejaRa||l.ra));
+ const localizacao=[logradouro&&[logradouro,numero].filter(Boolean).join(', '),complemento,bairro,
+  ra&&(!bairro||ra.toLocaleLowerCase('pt-BR')!==bairro.toLocaleLowerCase('pt-BR'))?ra:'',
+  limpar(l.municipio),limpar(l.ufNome)||limpar(l.ufSigla)].filter(Boolean);
+ const endereco=localizacao.join(', ');
+ const nomeUnidade=[limpar(l.tipoNome),limpar(l.unidadeNome)].filter(Boolean).join(' ');
+ return {nomeUnidade,nomeLocal:limpar(l.localNome),endereco,tipoCodigo:limpar(l.tipoCodigo)};
+}
+/** Resumo da chamada sem confundir presenças, justificativas, faltas e vagas. */
+function fraseDaChamada(chamada:ChamadaAta,tipoCodigo:string):string{
+ const publico=tipoCodigo==='PRAESIDIUM'?'dos oficiais e demais membros':'dos oficiais';
+ if(chamada.id===null) return `Na sequência, passou-se à chamada ${publico}, conforme o quadro de frequência.`;
+ const resumo=`${chamada.totalPresencas} comparecimentos (C), ${chamada.totalJustificadas} justificativas (J), ${chamada.totalFaltas} faltas (F), ${chamada.totalVagos} cargos vagos (V) e ${chamada.totalNaoInformados} não informados`;
+ const ressalva=chamada.situacao==='CONCLUIDA'?'':' (dados provisórios)';
+ return `Na sequência, passou-se à chamada ${publico}, registrando-se ${resumo}${ressalva}, conforme o quadro de frequência.`;
+}
+function ehChamada(i:Obj):boolean{return /CHAMADA|FREQU[EÊ]NCIA/i.test(pegar(i,'titulo','titulo_item'));}
+function ehNomeacaoRatificacao(i:Obj):boolean{
+ return /NOMEA[CÇ][AÃ]O|NOMEA[CÇ][OÕ]ES|RATIFICA[CÇ][AÃ]O|RATIFICA[CÇ][OÕ]ES|NOVOS OFICIAIS/i.test(pegar(i,'titulo','titulo_item'));
+}
+/** Agrupa nomeacoes e ratificacoes antes do quadro e evita duplicacao depois. */
+function blocoPreChamada(itens:Obj[]):string{
+ if(!itens.length)return '<p><strong>CHAMADA/NOMEAÇÃO / RATIFICAÇÕES:</strong></p>';
+ const detalhes=itens.map(i=>{
+  const {titulo,conteudo}=textoItem(i);
+  const rotulo=titulo.replace(/CHAMADA\s*\/?/ig,'').replace(/^\s*[/–—-]+\s*/,'').trim();
+  const simples=/^(NOMEA[CÇ][AÃ]O|NOMEA[CÇ][OÕ]ES|RATIFICA[CÇ][AÃ]O|RATIFICA[CÇ][OÕ]ES|NOVOS OFICIAIS)$/i.test(rotulo);
+  const complemento=rotulo&&!simples?`<strong>${escapar(rotulo)}</strong>: `:'';
+  return conteudo?`${complemento}${escapar(termino(conteudo))}`:'';
+ }).filter(Boolean).join(' ');
+ return `<p><strong>CHAMADA/NOMEAÇÃO / RATIFICAÇÕES:</strong>${detalhes?' '+detalhes:''}</p>`;
+}
+function padraoCabecalho(origem:Awaited<ReturnType<typeof origemAgenda>>,local:LocalDaAta,chamada:ChamadaAta,numeroAta:number,horaInicio?:string|null):string{
  const pauta=origem.itens.filter(i=>pegar(i,'secao').toUpperCase()!=='ANEXO');
  const ponto=pauta.findIndex(i=>/CHAMADA|FREQU[EÊ]NCIA/i.test(pegar(i,'titulo','titulo_item')));
  const limite=ponto>=0?ponto:Math.min(pauta.length,5);
- const iniciais=pauta.slice(0,limite);
- const h=origem.hora?.slice(0,5);
- const abertura=`Aos ${escapar(nomeDataPorExtenso(origem.dataReuniao))}${h?`, às ${escapar(h.replace(':','h'))}`:''}, reuniu-se a ${escapar(nome)}.`;
- const textos=iniciais.map((i,n)=>formatarItemAta(i,n)).filter(Boolean);
- return `<p>${abertura}</p>${textos.join('')}<p>Na sequência, passou-se à chamada dos oficiais e representantes, conforme o quadro de frequência.</p>`;
+ const iniciais=pauta.slice(0,limite).filter(i=>!ehNomeacaoRatificacao(i));
+ const nomeacoesRatificacoes=pauta.filter(i=>ehNomeacaoRatificacao(i));
+ const h=(horaInicio||origem.hora||'').slice(0,5);
+ const parteHorario=h?`, às ${horaPorExtenso(h)}`:'';
+ const lugar=local.nomeLocal?`na sala da ${escapar(local.nomeLocal)}`:'no local da reunião';
+ const endereco=local.endereco?`, ${local.nomeLocal?'situada':'situado'} em ${escapar(local.endereco)}`:'';
+ const abertura=`Aos ${escapar(nomeDataPorExtenso(origem.dataReuniao))}${parteHorario}, ${lugar}${endereco}, demos início a mais uma reunião da ${escapar(local.nomeUnidade.toLocaleUpperCase('pt-BR'))}, com as Orações Iniciais da Tessera e a reza do Santo Terço.`;
+ // A oração inicial já integra a abertura fixa; não a repetir em outro bloco.
+ const textos=iniciais.filter(i=>!/(ORA[CÇ][OÕ]ES INICIAIS|SANTO TER[CÇ]O)/i.test(pegar(i,'titulo','titulo_item')))
+  .map((i,n)=>formatarItemAta(i,n,numeroAta)).filter(Boolean);
+ return `<p>${abertura}</p>${textos.join('')}${blocoPreChamada(nomeacoesRatificacoes)}<p>${fraseDaChamada(chamada,local.tipoCodigo)}</p>`;
 }
 function padraoFim(origem:Awaited<ReturnType<typeof origemAgenda>>):string{
  const pauta=origem.itens.filter(i=>pegar(i,'secao').toUpperCase()!=='ANEXO');
  const ponto=pauta.findIndex(i=>/CHAMADA|FREQU[EÊ]NCIA/i.test(pegar(i,'titulo','titulo_item')));
- const itens=pauta.slice(ponto>=0?ponto+1:Math.min(pauta.length,5));
+ const itens=pauta.slice(ponto>=0?ponto+1:Math.min(pauta.length,5)).filter(i=>!ehNomeacaoRatificacao(i));
  const textos=itens.map((i,n)=>formatarItemAta(i,n)).filter(Boolean);
  return `${textos.join('')}<p>Não havendo outros assuntos a tratar, foi encerrada a reunião, da qual foi lavrada a presente ata, que será submetida à leitura e aprovação.</p>`;
 }
-const nomeUnidade=async(u:string):Promise<string>=>{const r=await sql<{nome:string;tipo:string}>(`SELECT ul.nome,tu.nome AS tipo FROM legio.unidade_legionaria ul JOIN legio.tipo_unidade tu ON tu.id=ul.tipo_unidade_id WHERE ul.id=CAST(:u AS bigint)`,{u});return r[0]?`${r[0].tipo} ${r[0].nome}`:'Unidade';};
 
 /** Lê a chamada CONCLUÍDA da data/unidade; devolve lacunas sem inventar presença. */
 async function chamadaDaReuniao(unidadeId:string,dia:string,chamadaId?:string|null):Promise<ChamadaAta>{
@@ -157,7 +251,7 @@ async function chamadaDaReuniao(unidadeId:string,dia:string,chamadaId?:string|nu
  ${chamadaId?'AND c.id=CAST(:id AS bigint)':''}
  ORDER BY c.id DESC LIMIT 1`,{u:unidadeId,d:dia,...(chamadaId?{id:chamadaId}:{})});
  const cab=chamadas[0];
- if(!cab)return {id:null,situacao:null,cabecalho:'Chamada não cadastrada para esta data.',linhas:[],totalMarcacoes:0,aviso:'Não foi localizada chamada desta unidade e data.'};
+ if(!cab)return {id:null,situacao:null,cabecalho:'Chamada não cadastrada para esta data.',linhas:[],totalMarcacoes:0,totalPresencas:0,totalJustificadas:0,totalFaltas:0,totalVagos:0,totalNaoInformados:0,aviso:'Não foi localizada chamada desta unidade e data.'};
  const registros=await sql<{unidadeId:string;unidadeNome:string;unidadeTipo:string;ra:string|null;municipio:string|null;uf:string|null;cargoCodigo:string;cargoNome:string;situacao:string|null}>(`
  SELECT i.unidade_representada_id::text AS "unidadeId",ul.nome AS "unidadeNome",tu.codigo AS "unidadeTipo",
  sl.nome AS ra,m.nome AS municipio,uf.sigla AS uf,
@@ -176,12 +270,37 @@ async function chamadaDaReuniao(unidadeId:string,dia:string,chamadaId?:string|nu
  const siglas=['D. Esp.','Pres.','V. Pres.','1º Sec.','2º Sec.','1º Tes.','2º Tes.'];
  for(const x of registros){let l=mapa.get(x.unidadeId);if(!l){l={unidadeId:x.unidadeId,unidadeNome:x.unidadeNome,unidadeTipo:x.unidadeTipo,localizacao:[x.ra,x.municipio,x.uf].filter(Boolean).join(' — '),cargos:cargos.map((codigo,i)=>({codigo,sigla:siglas[i],situacao:null}))};mapa.set(x.unidadeId,l);}const c=l.cargos.find(c=>c.codigo===x.cargoCodigo);if(c)c.situacao=x.situacao;}
  // Para Praesidium, contagem nominal disponível na tabela específica.
- const membros=await sql<{total:number;presentes:number}>(`SELECT COUNT(*)::integer AS total, COUNT(*) FILTER(WHERE situacao='C')::integer AS presentes
+ const membros=await sql<{total:number;presentes:number;justificadas:number;faltas:number;vagos:number;naoInformados:number}>(`
+ SELECT COUNT(*)::integer AS total,
+ COUNT(*) FILTER (WHERE situacao='C')::integer AS presentes,
+ COUNT(*) FILTER (WHERE situacao='J')::integer AS justificadas,
+ COUNT(*) FILTER (WHERE situacao='F')::integer AS faltas,
+ COUNT(*) FILTER (WHERE situacao='V')::integer AS vagos,
+ COUNT(*) FILTER (WHERE situacao IS NULL)::integer AS "naoInformados"
  FROM legio.frequencia_vp_membro WHERE chamada_id=CAST(:id AS bigint)`,{id:cab.id});
- const totalMarcacoes=registros.filter(x=>x.situacao!==null).length;
- return {id:cab.id,situacao:cab.situacao,cabecalho:`Chamada nº ${cab.numeroChamada} — ${dia.split('-').reverse().join('/')} — ${cab.situacao}`,linhas:[...mapa.values()],totalMarcacoes,
+ const usaMembros=Number(membros[0]?.total??0)>0;
+ // Em Praesidia, a chamada é nominal; nos demais conselhos, é por cargo.
+ // Nunca somar as duas tabelas para a mesma chamada.
+ const situacoes: Array<string|null>=usaMembros
+   ? []
+   : registros.map(r=>r.situacao);
+ const contagem=(codigo:string)=>usaMembros
+   ? Number(codigo==='C'?membros[0]?.presentes:codigo==='J'?membros[0]?.justificadas:codigo==='F'?membros[0]?.faltas:membros[0]?.vagos)
+   : situacoes.filter(s=>s===codigo).length;
+ const totalPresencas=contagem('C');
+ const totalJustificadas=contagem('J');
+ const totalFaltas=contagem('F');
+ const totalVagos=contagem('V');
+ const totalNaoInformados=usaMembros
+   ? Number(membros[0]?.naoInformados??0)
+   : situacoes.filter(s=>s===null || s==='').length;
+ const totalMarcacoes=usaMembros
+   ? Number(membros[0]?.total??0)-totalNaoInformados
+   : situacoes.length-totalNaoInformados;
+ return {id:cab.id,situacao:cab.situacao,cabecalho:`Chamada nº ${cab.numeroChamada} — ${dia.split('-').reverse().join('/')} — ${cab.situacao}`,linhas:[...mapa.values()],
+   totalMarcacoes,totalPresencas,totalJustificadas,totalFaltas,totalVagos,totalNaoInformados,
    aviso:cab.situacao!=='CONCLUIDA'?'A chamada ainda não foi concluída; os dados podem mudar.':
-     (registros.length===0&&Number(membros[0]?.total??0)>0?`Praesidium: ${membros[0]?.presentes??0} presenças nominais registradas em ${membros[0]?.total??0} membros.`:null)};
+     (registros.length===0&&usaMembros?'Praesidium: contagem nominal de membros.':null)};
 }
 
 const campos=`a.id::text AS id,a.unidade_id::text AS "unidadeId",a.agenda_reuniao_id::text AS "agendaId",a.numero_ata AS "numeroAta",a.data_reuniao::text AS "dataReuniao",to_char(a.hora_inicio,'HH24:MI') AS "horaInicio",to_char(a.hora_fim,'HH24:MI') AS "horaFim",a.situacao,
@@ -202,13 +321,13 @@ export async function criarRascunho(usuario:string,agendaId:string,numeroInforma
  const numeroAta=numeroInformado==null||numeroInformado===''?origem.numeroAgenda:numero(numeroInformado,'Número da ata');
  const existente=await sql<{id:string}>(`SELECT id::text AS id FROM legio.ata_reuniao WHERE agenda_reuniao_id=CAST(:a AS bigint) AND unidade_id=CAST(:u AS bigint)`,{a:agendaId,u:origem.unidadeId});
  if(existente[0])return obterAta(usuario,existente[0].id); // idempotente
- const nome=await nomeUnidade(origem.unidadeId);
+ const local=await buscarLocalDaAta(origem.unidadeId);
  const chamada=await chamadaDaReuniao(origem.unidadeId,origem.dataReuniao);
  try{
  const criadas=await sql<{id:string}>(`INSERT INTO legio.ata_reuniao
  (unidade_id,agenda_reuniao_id,frequencia_vp_chamada_id,numero_ata,data_reuniao,hora_inicio,hora_fim,situacao,texto_cabecalho,texto_fim,usuario_cadastro_id,usuario_alteracao_id)
  VALUES (CAST(:u AS bigint),CAST(:a AS bigint),CAST(:c AS bigint),:n,CAST(:d AS date),CAST(:inicio AS time),NULL,'RASCUNHO',:cab,:fim,CAST(:usuario AS bigint),CAST(:usuario AS bigint))
- RETURNING id::text AS id`,{u:origem.unidadeId,a:agendaId,c:chamada.id,n:numeroAta,d:origem.dataReuniao,inicio:hora(origem.hora,false,'Horário inicial'),cab:padraoCabecalho(origem,nome),fim:padraoFim(origem),usuario});
+ RETURNING id::text AS id`,{u:origem.unidadeId,a:agendaId,c:chamada.id,n:numeroAta,d:origem.dataReuniao,inicio:hora(origem.hora,false,'Horário inicial'),cab:padraoCabecalho(origem,local,chamada,numeroAta),fim:padraoFim(origem),usuario});
  return obterAta(usuario,criadas[0].id);
  }catch(e){const erro=e as {parent?:{code?:string}};if(erro.parent?.code==='23505')throw new HttpError(409,'Já existe uma ata para essa reunião ou número nesta unidade.');throw e;}
 }
@@ -254,8 +373,9 @@ export async function sobreporTextosDaAgenda(usuario:string,ataId:string,versao:
  const origem=await origemAgenda(ata.agendaId);
  if(origem.unidadeId!==ata.unidadeId||origem.dataReuniao!==ata.dataReuniao)
   throw new HttpError(409,'A agenda vinculada não corresponde à unidade e à data da ata.');
- const nome=await nomeUnidade(ata.unidadeId);
- const cab=textoSeguro(padraoCabecalho(origem,nome));
+ const local=await buscarLocalDaAta(ata.unidadeId);
+ const chamada=await chamadaDaReuniao(ata.unidadeId,ata.dataReuniao);
+ const cab=textoSeguro(padraoCabecalho(origem,local,chamada,ata.numeroAta,ata.horaInicio));
  const fim=textoSeguro(padraoFim(origem));
  const linhas=await sql<{id:string}>(`
  UPDATE legio.ata_reuniao
